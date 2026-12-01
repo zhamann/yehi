@@ -37,6 +37,8 @@ docker build -t yehi .
 docker run --rm -v "$PWD:/work" yehi video video.json -o out.mp4
 ```
 
+Without a GPU passed through, the image renders on the CPU through Mesa's software Vulkan driver (lavapipe). With an NVIDIA GPU (`--gpus all`) it uses the GPU and NVENC.
+
 `yehi info` shows which GPU and encoders it will use.
 
 ## Use

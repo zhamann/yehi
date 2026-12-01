@@ -31,37 +31,40 @@ struct Cli {
     cmd: Cmd,
 }
 
+#[derive(clap::Args)]
+struct VideoArgs {
+    spec: PathBuf,
+    /// Output file: .mp4, .mov or .mkv (`ProRes`: .mov or .mkv).
+    #[arg(short, long)]
+    out: PathBuf,
+    #[arg(long, value_enum, default_value = "h264")]
+    codec: Codec,
+    /// auto, hardware, software, or an ffmpeg encoder name such as libx264.
+    #[arg(long, default_value = "auto")]
+    encoder: String,
+    #[arg(long, value_enum, default_value = "standard")]
+    quality: Quality,
+    /// Target bitrate such as 12M, overriding --quality's.
+    #[arg(long)]
+    bitrate: Option<String>,
+    /// Leave out the audio.
+    #[arg(long)]
+    no_audio: bool,
+    /// Render from this time in seconds (a preview of part of the video, or one chunk of a split render).
+    #[arg(long)]
+    start: Option<f64>,
+    /// Render up to this time in seconds.
+    #[arg(long)]
+    end: Option<f64>,
+    /// Render without encoding, to measure rendering alone.
+    #[arg(long, hide = true)]
+    benchmark: bool,
+}
+
 #[derive(Subcommand)]
 enum Cmd {
     /// Render the video.
-    Video {
-        spec: PathBuf,
-        /// Output file: .mp4, .mov or .mkv (ProRes: .mov or .mkv).
-        #[arg(short, long)]
-        out: PathBuf,
-        #[arg(long, value_enum, default_value = "h264")]
-        codec: Codec,
-        /// auto, hardware, software, or an ffmpeg encoder name such as libx264.
-        #[arg(long, default_value = "auto")]
-        encoder: String,
-        #[arg(long, value_enum, default_value = "standard")]
-        quality: Quality,
-        /// Target bitrate such as 12M, overriding --quality's.
-        #[arg(long)]
-        bitrate: Option<String>,
-        /// Leave out the audio.
-        #[arg(long)]
-        no_audio: bool,
-        /// Render from this time in seconds (a preview of part of the video, or one chunk of a split render).
-        #[arg(long)]
-        start: Option<f64>,
-        /// Render up to this time in seconds.
-        #[arg(long)]
-        end: Option<f64>,
-        /// Render without encoding, to measure rendering alone.
-        #[arg(long, hide = true)]
-        benchmark: bool,
-    },
+    Video(VideoArgs),
     /// Render still frames at times in seconds, as PNG (or JPEG with a .jpg out).
     Still {
         spec: PathBuf,
@@ -108,143 +111,156 @@ fn run() -> Result<()> {
             print!("{}", include_str!("../docs/spec.md"));
             Ok(())
         }
-        Cmd::Info => {
-            let g = Gpu::new()?;
-            println!("GPU: {} ({:?}, {:?})", g.info.name, g.info.backend, g.info.device_type);
-            for c in [Codec::H264, Codec::Hevc, Codec::Prores] {
-                println!("{c:?} encoder: {}", encode::pick(c, "auto").unwrap_or_else(|e| format!("none ({e})")));
-            }
-            Ok(())
-        }
-        Cmd::Check { spec } => {
-            let t0 = Instant::now();
-            let comp = spec::load(&spec)?;
-            check_audio(&comp)?;
-            let gpu = Gpu::new()?;
-            let mut scene = Scene::load(&comp, gpu)?;
-            let mut draws = 0;
-            for f in [0, comp.frames / 2, comp.frames - 1] {
-                draws = draws.max(scene.frame(f)?.inst.len());
-            }
-            println!(
-                "ok: {}x{} at {} fps, {:.2}s ({} frames), {} top-level layers, up to {draws} quads a frame; loaded in {:.2}s",
-                comp.width,
-                comp.height,
-                comp.fps,
-                comp.duration,
-                comp.frames,
-                comp.layers.len(),
-                t0.elapsed().as_secs_f64()
-            );
-            if comp.width % 8 != 0 {
-                eprintln!(
-                    "warning: width {} isn't a multiple of 8, so `yehi video` will refuse it (stills and sheets work)",
-                    comp.width
-                );
-            }
-            Ok(())
-        }
-        Cmd::Video { spec, out, codec, encoder, quality, bitrate, no_audio, start, end, benchmark } => {
-            let t0 = Instant::now();
-            encode::check_output(&out, codec)?;
-            if let Some(b) = &bitrate {
-                encode::check_bitrate(b)?;
-            }
-            let comp = spec::load(&spec)?;
-            if comp.width % 8 != 0 {
-                bail!("width must be a multiple of 8 for video output (got {})", comp.width);
-            }
-            let first = match start {
-                None => 0,
-                Some(s) if s.is_finite() && s >= 0.0 && s < comp.duration => time_to_frame(&comp, s),
-                Some(s) => bail!("--start must be from 0 to before the video's end at {}s, got {s}", comp.duration),
-            };
-            let last = match end {
-                None => comp.frames,
-                Some(e) if e.is_finite() && e <= comp.duration + 1e-9 => {
-                    ((e * comp.fps).round() as u32).min(comp.frames)
-                }
-                Some(e) => bail!("--end must be at most the video's {}s, got {e}", comp.duration),
-            };
-            if last <= first {
-                bail!("--end must come at least a frame after --start");
-            }
-            let range = first..last;
-            let enc = if benchmark { "no encoder (--benchmark)".to_string() } else { encode::pick(codec, &encoder)? };
-            let gpu = Gpu::new()?;
-            let mut scene = Scene::load(&comp, gpu)?;
-            let mut audio = if no_audio { vec![] } else { comp.audio.clone() };
-            if !no_audio {
-                audio.extend(scene.video_audio.iter().cloned());
-            }
-            let loaded = t0.elapsed().as_secs_f64();
-            let opts = Opts { quality, bitrate };
-            if let Some(dir) = out.parent()
-                && !dir.as_os_str().is_empty()
-            {
-                std::fs::create_dir_all(dir)?;
-            }
-            let child = if benchmark {
-                None
-            } else {
-                let span = (range.start as f64 / comp.fps, range.end as f64 / comp.fps);
-                Some(encode::spawn(&out, &comp, &audio, &enc, &opts, span)?)
-            };
-            let t1 = Instant::now();
-            let n = range.len() as u32;
-            render_video(&mut scene, child, range)?;
-            let secs = t1.elapsed().as_secs_f64();
-            println!(
-                "{}: {} frames ({:.2}s of video) in {:.2}s ({:.0} fps), plus {:.2}s loading, with {} on {} ({:?})",
-                out.display(),
-                n,
-                n as f64 / comp.fps,
-                secs,
-                n as f64 / secs,
-                loaded,
-                enc,
-                scene.gpu.info.name,
-                scene.gpu.info.backend
-            );
-            Ok(())
-        }
-        Cmd::Still { spec, times, out } => {
-            let comp = spec::load(&spec)?;
-            let mut scene = Scene::load(&comp, Gpu::new()?)?;
-            for &t in &times {
-                check_time(&comp, t)?;
-            }
-            let single = times.len() == 1 && out.extension().is_some();
-            if !single {
-                std::fs::create_dir_all(&out)?;
-            }
-            for t in times {
-                let img = still(&mut scene, time_to_frame(&comp, t))?;
-                let path = if single { out.clone() } else { out.join(format!("still_{t}.png")) };
-                save(&img, &path)?;
-                println!("{}", path.display());
-            }
-            Ok(())
-        }
-        Cmd::Sheet { spec, out, count, times, width } => {
-            let comp = spec::load(&spec)?;
-            let mut scene = Scene::load(&comp, Gpu::new()?)?;
-            let times =
-                times.unwrap_or_else(|| (0..count).map(|k| (k as f64 + 0.5) * comp.duration / count as f64).collect());
-            for &t in &times {
-                check_time(&comp, t)?;
-            }
-            let mut frames = Vec::new();
-            for &t in &times {
-                frames.push((t, still(&mut scene, time_to_frame(&comp, t))?));
-            }
-            let img = sheet::compose(&frames, width);
-            save(&img, &out)?;
-            let list: Vec<String> = times.iter().map(|t| format!("{t:.2}")).collect();
-            println!("{}: frames at {}s", out.display(), list.join(", "));
-            Ok(())
-        }
+        Cmd::Info => info(),
+        Cmd::Check { spec } => check(&spec),
+        Cmd::Video(args) => video(args),
+        Cmd::Still { spec, times, out } => stills(&spec, times, &out),
+        Cmd::Sheet { spec, out, count, times, width } => contact_sheet(&spec, &out, count, times, width),
     }
+}
+
+fn info() -> Result<()> {
+    let g = Gpu::new()?;
+    println!("GPU: {} ({:?}, {:?})", g.info.name, g.info.backend, g.info.device_type);
+    for c in [Codec::H264, Codec::Hevc, Codec::Prores] {
+        println!("{c:?} encoder: {}", encode::pick(c, "auto").unwrap_or_else(|e| format!("none ({e})")));
+    }
+    Ok(())
+}
+
+fn check(spec: &Path) -> Result<()> {
+    let t0 = Instant::now();
+    let comp = spec::load(spec)?;
+    check_audio(&comp)?;
+    let gpu = Gpu::new()?;
+    let mut scene = Scene::load(&comp, gpu)?;
+    let mut draws = 0;
+    for f in [0, comp.frames / 2, comp.frames - 1] {
+        draws = draws.max(scene.frame(f)?.inst.len());
+    }
+    println!(
+        "ok: {}x{} at {} fps, {:.2}s ({} frames), {} top-level layers, up to {draws} quads a frame; loaded in {:.2}s",
+        comp.width,
+        comp.height,
+        comp.fps,
+        comp.duration,
+        comp.frames,
+        comp.layers.len(),
+        t0.elapsed().as_secs_f64()
+    );
+    if comp.width % 8 != 0 {
+        eprintln!(
+            "warning: width {} isn't a multiple of 8, so `yehi video` will refuse it (stills and sheets work)",
+            comp.width
+        );
+    }
+    Ok(())
+}
+
+fn frame_range(comp: &spec::Comp, start: Option<f64>, end: Option<f64>) -> Result<std::ops::Range<u32>> {
+    let first = match start {
+        None => 0,
+        Some(s) if s.is_finite() && s >= 0.0 && s < comp.duration => time_to_frame(comp, s),
+        Some(s) => bail!("--start must be from 0 to before the video's end at {}s, got {s}", comp.duration),
+    };
+    let last = match end {
+        None => comp.frames,
+        Some(e) if e.is_finite() && e <= comp.duration + 1e-9 => ((e * comp.fps).round() as u32).min(comp.frames),
+        Some(e) => bail!("--end must be at most the video's {}s, got {e}", comp.duration),
+    };
+    if last <= first {
+        bail!("--end must come at least a frame after --start");
+    }
+    Ok(first..last)
+}
+
+fn video(args: VideoArgs) -> Result<()> {
+    let VideoArgs { spec, out, codec, encoder, quality, bitrate, no_audio, start, end, benchmark } = args;
+    let t0 = Instant::now();
+    encode::check_output(&out, codec)?;
+    if let Some(b) = &bitrate {
+        encode::check_bitrate(b)?;
+    }
+    let comp = spec::load(&spec)?;
+    if comp.width % 8 != 0 {
+        bail!("width must be a multiple of 8 for video output (got {})", comp.width);
+    }
+    let range = frame_range(&comp, start, end)?;
+    let enc = if benchmark { "no encoder (--benchmark)".to_string() } else { encode::pick(codec, &encoder)? };
+    let gpu = Gpu::new()?;
+    let mut scene = Scene::load(&comp, gpu)?;
+    let mut audio = if no_audio { vec![] } else { comp.audio.clone() };
+    if !no_audio {
+        audio.extend(scene.video_audio.iter().cloned());
+    }
+    let loaded = t0.elapsed().as_secs_f64();
+    let opts = Opts { quality, bitrate };
+    if let Some(dir) = out.parent()
+        && !dir.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(dir)?;
+    }
+    let child = if benchmark {
+        None
+    } else {
+        let span = (f64::from(range.start) / comp.fps, f64::from(range.end) / comp.fps);
+        Some(encode::spawn(&out, &comp, &audio, &enc, &opts, span)?)
+    };
+    let t1 = Instant::now();
+    let n = range.len() as u32;
+    render_video(&mut scene, child, range)?;
+    let secs = t1.elapsed().as_secs_f64();
+    println!(
+        "{}: {} frames ({:.2}s of video) in {:.2}s ({:.0} fps), plus {:.2}s loading, with {} on {} ({:?})",
+        out.display(),
+        n,
+        f64::from(n) / comp.fps,
+        secs,
+        f64::from(n) / secs,
+        loaded,
+        enc,
+        scene.gpu.info.name,
+        scene.gpu.info.backend
+    );
+    Ok(())
+}
+
+fn stills(spec: &Path, times: Vec<f64>, out: &Path) -> Result<()> {
+    let comp = spec::load(spec)?;
+    let mut scene = Scene::load(&comp, Gpu::new()?)?;
+    for &t in &times {
+        check_time(&comp, t)?;
+    }
+    let single = times.len() == 1 && out.extension().is_some();
+    if !single {
+        std::fs::create_dir_all(out)?;
+    }
+    for t in times {
+        let img = still(&mut scene, time_to_frame(&comp, t))?;
+        let path = if single { out.to_path_buf() } else { out.join(format!("still_{t}.png")) };
+        save(&img, &path)?;
+        println!("{}", path.display());
+    }
+    Ok(())
+}
+
+fn contact_sheet(spec: &Path, out: &Path, count: u32, times: Option<Vec<f64>>, width: u32) -> Result<()> {
+    let comp = spec::load(spec)?;
+    let mut scene = Scene::load(&comp, Gpu::new()?)?;
+    let times =
+        times.unwrap_or_else(|| (0..count).map(|k| (f64::from(k) + 0.5) * comp.duration / f64::from(count)).collect());
+    for &t in &times {
+        check_time(&comp, t)?;
+    }
+    let mut frames = Vec::new();
+    for &t in &times {
+        frames.push((t, still(&mut scene, time_to_frame(&comp, t))?));
+    }
+    let img = sheet::compose(&frames, width);
+    save(&img, out)?;
+    let list: Vec<String> = times.iter().map(|t| format!("{t:.2}")).collect();
+    println!("{}: frames at {}s", out.display(), list.join(", "));
+    Ok(())
 }
 
 fn check_time(comp: &spec::Comp, t: f64) -> Result<()> {
@@ -278,7 +294,7 @@ fn check_audio(comp: &spec::Comp) -> Result<()> {
 }
 
 fn time_to_frame(comp: &spec::Comp, t: f64) -> u32 {
-    ((t * comp.fps + 1e-6).floor() as i64).clamp(0, comp.frames as i64 - 1) as u32
+    ((t * comp.fps + 1e-6).floor() as i64).clamp(0, i64::from(comp.frames) - 1) as u32
 }
 
 fn save(img: &image::RgbaImage, path: &Path) -> Result<()> {
@@ -313,7 +329,7 @@ fn save(img: &image::RgbaImage, path: &Path) -> Result<()> {
 fn record_frame(scene: &mut Scene, f: u32, out: &wgpu::Buffer, yuv: bool) -> Result<wgpu::CommandEncoder> {
     let fr = scene.frame(f)?;
     scene.gpu.upload(&fr.inst, &fr.uniforms);
-    let mut enc = scene.gpu.device.create_command_encoder(&Default::default());
+    let mut enc = scene.gpu.device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
     scene.gpu.record(&mut enc, scene.main, scene.comp.background, &fr.ops);
     scene.gpu.convert(&mut enc, scene.main, out, f, yuv);
     Ok(enc)
@@ -339,7 +355,7 @@ fn readback(gpu: &Gpu, size: u64) -> wgpu::Buffer {
 
 fn still(scene: &mut Scene, f: u32) -> Result<image::RgbaImage> {
     let (w, h) = (scene.comp.width, scene.comp.height);
-    let size = (w * h * 4) as u64;
+    let size = u64::from(w * h * 4);
     let buf = storage(&scene.gpu, size);
     let rb = readback(&scene.gpu, size);
     let mut enc = record_frame(scene, f, &buf, false)?;
@@ -361,7 +377,7 @@ fn still(scene: &mut Scene, f: u32) -> Result<image::RgbaImage> {
 /// several frames in flight so the GPU, the copy back, and the encoder all work at once.
 fn render_video(scene: &mut Scene, mut child: Option<std::process::Child>, frames: std::ops::Range<u32>) -> Result<()> {
     const RING: usize = 4;
-    let (w, h) = (scene.comp.width as u64, scene.comp.height as u64);
+    let (w, h) = (u64::from(scene.comp.width), u64::from(scene.comp.height));
     let size = w * h * 3 / 2;
     let conv = storage(&scene.gpu, size);
     let slots: Vec<wgpu::Buffer> = (0..RING).map(|_| readback(&scene.gpu, size)).collect();
@@ -410,8 +426,6 @@ fn render_video(scene: &mut Scene, mut child: Option<std::process::Child>, frame
         let mut enc = record_frame(scene, f, &conv, true)?;
         enc.copy_buffer_to_buffer(&conv, 0, &slots[slot], 0, size);
         let idx = scene.gpu.queue.submit([enc.finish()]);
-        // a failed map shows up in drain's get_mapped_range; one still pending when ffmpeg quits early is
-        // cancelled when the buffers drop, which is fine
         slots[slot].map_async(wgpu::MapMode::Read, .., |_| {});
         pending.push_back((slot, idx));
     }

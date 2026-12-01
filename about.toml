@@ -1,5 +1,3 @@
-# Licenses of the crates compiled into yehi's binaries; `cargo about generate about.hbs` writes their notices,
-# which every release ships as THIRD-PARTY-LICENSES.txt. A dependency under any other license fails the release.
 accepted = [
     "Apache-2.0",
     "Apache-2.0 WITH LLVM-exception",
@@ -14,7 +12,6 @@ accepted = [
     "Unlicense",
     "Zlib",
 ]
-# the release targets, so platform-only crates (Windows, macOS) are included
 targets = [
     "aarch64-apple-darwin",
     "x86_64-apple-darwin",

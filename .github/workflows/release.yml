@@ -1,7 +1,5 @@
 name: Release
 
-# Push a tag matching Cargo.toml's version (v0.2.0) on a commit in main to build every platform's binary, publish
-# the npm packages (@zhamann/yehi and its yehi-<platform> binaries), and attach the binaries to a GitHub release.
 
 on:
   push:
@@ -10,14 +8,9 @@ on:
 permissions:
   contents: read
 
-# one release per tag at a time; a second push of the same tag waits rather than racing the first
 concurrency:
   group: release-${{ github.ref }}
   cancel-in-progress: false
-
-env:
-  # a known compiler for published binaries; bump it on purpose
-  RUST_TOOLCHAIN: "1.99.1"
 
 jobs:
   checks:
@@ -31,6 +24,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
+          persist-credentials: false
       - id: v
         run: |
           v=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
@@ -52,7 +46,6 @@ jobs:
         include:
           - { platform: darwin-arm64, target: aarch64-apple-darwin, os: macos-latest }
           - { platform: darwin-x64, target: x86_64-apple-darwin, os: macos-latest }
-          # linked against glibc 2.17 with zig, so the binaries run on any Linux from the last decade
           - { platform: linux-x64, target: x86_64-unknown-linux-gnu, os: ubuntu-24.04, glibc: "2.17" }
           - { platform: linux-arm64, target: aarch64-unknown-linux-gnu, os: ubuntu-24.04-arm, glibc: "2.17" }
           - { platform: win32-x64, target: x86_64-pc-windows-msvc, os: windows-latest }
@@ -61,13 +54,11 @@ jobs:
       MACOSX_DEPLOYMENT_TARGET: "11.0"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
-          toolchain: ${{ env.RUST_TOOLCHAIN }}
-          targets: ${{ matrix.target }}
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          key: ${{ matrix.target }}
+          persist-credentials: false
+      - name: Install the pinned toolchain without a build cache
+        shell: bash
+        run: rustup toolchain install && rustup target add ${{ matrix.target }}
       - name: Build
         shell: bash
         run: |
@@ -84,7 +75,6 @@ jobs:
           exe=yehi; [ "${{ runner.os }}" = Windows ] && exe=yehi.exe
           cp target/${{ matrix.target }}/dist/$exe out/${{ matrix.platform }}/
           bin=out/${{ matrix.platform }}/$exe
-          # run it where this runner can: natively, or the Intel Mac build through Rosetta
           if [ "${{ matrix.platform }}" = darwin-x64 ]; then
             if arch -x86_64 /usr/bin/true 2>/dev/null; then arch -x86_64 "$bin" --version; else echo "no Rosetta: not run"; fi
           else
@@ -100,9 +90,9 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
-          toolchain: ${{ env.RUST_TOOLCHAIN }}
+          persist-credentials: false
+      - run: rustup toolchain install
       - run: scripts/third-party-licenses.sh notices/THIRD-PARTY-LICENSES.txt
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -117,6 +107,8 @@ jobs:
       id-token: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           path: artifacts
@@ -124,25 +116,21 @@ jobs:
         with:
           node-version: 24
           registry-url: https://registry.npmjs.org
-      # npm 11.5 or later publishes through trusted publishing when a package has it set up, and with
-      # NPM_TOKEN otherwise
-      - run: npm install -g npm@11
+          package-manager-cache: false
+      - name: npm 11.5 or later, for trusted publishing
+        run: npm install -g npm@11
       - run: node npm/stage.mjs --artifacts artifacts --out dist --notices artifacts/notices/THIRD-PARTY-LICENSES.txt --require-all
       - name: Publish to npm
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
           VERSION: ${{ needs.version.outputs.version }}
         run: |
-          # a prerelease (0.2.0-rc.1) goes out under "next", so "latest" stays on the newest stable release
           tag=latest; case "$VERSION" in *-*) tag=next;; esac
-          # the platform packages first, so the launcher never points at a binary that isn't there; skip what's
-          # already published, so a failed release can be re-run
           for dir in dist/yehi-* dist/yehi; do
             name=$(node -p "require('./$dir/package.json').name")
             if npm view "$name@$VERSION" version >/dev/null 2>&1; then
               echo "$name@$VERSION is already published"
             else
-              # ./ so npm reads it as a folder, not a GitHub user/repo
               npm publish "./$dir" --access public --provenance --tag "$tag"
             fi
           done
@@ -154,7 +142,6 @@ jobs:
           mkdir -p assets
           for p in darwin-arm64 darwin-x64 linux-x64 linux-arm64 win32-x64; do
             d=artifacts/$p
-            # artifact transfer drops the executable bit
             chmod +x "$d"/yehi*
             cp LICENSE artifacts/notices/THIRD-PARTY-LICENSES.txt "$d"/
             name=yehi-$VERSION-$p

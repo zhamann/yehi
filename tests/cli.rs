@@ -1,5 +1,3 @@
-//! End-to-end: the binary on the bundled example. Needs a GPU or a software Vulkan driver, and ffmpeg.
-
 use std::path::PathBuf;
 use std::process::Command;
 
@@ -28,10 +26,9 @@ fn still_draws_the_frame() {
     yehi(&["still", "examples/hello.json", "2", "-o", p.to_str().unwrap()]);
     let img = image::open(&p).unwrap().to_rgba8();
     assert_eq!(img.dimensions(), (1080, 1920));
-    // the amber block behind "OF TIME" sits at (540, 1100); away from its letters it's amber
-    let px = img.get_pixel(300, 1100);
+    let amber_block_beside_its_letters = img.get_pixel(300, 1100);
+    let px = amber_block_beside_its_letters;
     assert!(px[0] > 180 && px[1] > 130 && px[2] < 150, "expected the amber block, got {px:?}");
-    // the sky above is dark
     let sky = img.get_pixel(540, 200);
     assert!(sky[0] < 80 && sky[2] < 90, "expected dark sky, got {sky:?}");
 }
@@ -73,15 +70,13 @@ fn errors_point_at_the_field() {
     assert!(err.contains("layers[0].opacity"), "{err}");
 }
 
-/// A 24 fps clip in a 30 fps video: each frame shows the source frame on screen at its time, the same whether
-/// it's rendered alone, after earlier frames, or after later ones.
 #[test]
 fn video_frames_are_independent_of_order() {
     let dir = tmp("independent");
     std::fs::create_dir_all(&dir).unwrap();
-    // each source frame's brightness encodes its number
+    let luma_encodes_frame_number = "nullsrc=s=64x64:r=24:d=2,geq=lum='16+N*4':cb=128:cr=128";
     let made = Command::new("ffmpeg")
-        .args(["-v", "error", "-y", "-f", "lavfi", "-i", "nullsrc=s=64x64:r=24:d=2,geq=lum='16+N*4':cb=128:cr=128"])
+        .args(["-v", "error", "-y", "-f", "lavfi", "-i", luma_encodes_frame_number])
         .args(["-c:v", "libx264", "-qp", "0", "-g", "12", "-bf", "2", "-pix_fmt", "yuv420p"])
         .arg(dir.join("clip.mp4"))
         .status()
@@ -93,7 +88,7 @@ fn video_frames_are_independent_of_order() {
         r#"{"width": 64, "height": 64, "fps": 30, "duration": 2, "layers": [{"type": "video", "src": "clip.mp4", "size": [64, 64]}]}"#,
     )
     .unwrap();
-    let times: Vec<String> = (0..60).map(|k| format!("{}", k as f64 / 30.0)).collect();
+    let times: Vec<String> = (0..60).map(|k| format!("{}", f64::from(k) / 30.0)).collect();
     let spec = spec.to_str().unwrap();
     let render = |out: &str, ts: &[&String]| {
         let mut args = vec!["still", spec];
@@ -115,9 +110,12 @@ fn video_frames_are_independent_of_order() {
         if [7, 31, 0, 44, 13].contains(&k) {
             assert_eq!(fwd, shade(dir.join(format!("alone{k}")).join(&name)), "frame {k} differs alone");
         }
-        // the shade back to the source frame number: 16 + 4n in limited-range luma
-        let n = (fwd as f64 * 219.0 / 255.0 / 4.0).round() as i64;
-        assert_eq!(n, (k as f64 / 30.0 * 24.0 + 1e-6).floor() as i64, "frame {k} shows the wrong source frame");
+        let source_frame_from_limited_range_luma = (f64::from(fwd) * 219.0 / 255.0 / 4.0).round() as i64;
+        assert_eq!(
+            source_frame_from_limited_range_luma,
+            (k as f64 / 30.0 * 24.0 + 1e-6).floor() as i64,
+            "frame {k} shows the wrong source frame"
+        );
     }
 }
 
@@ -143,7 +141,6 @@ fn bad_arguments_fail_cleanly() {
     }
 }
 
-/// A video's sound plays only while its layer and the group around it are on screen.
 #[test]
 fn video_sound_stops_with_its_group() {
     let dir = tmp("sound");

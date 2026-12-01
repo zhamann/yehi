@@ -1,5 +1,3 @@
-//! The GPU side: device, pipelines, textures, and executing a frame's draw list.
-
 use crate::spec::Blend;
 use anyhow::{Result, anyhow, bail};
 use bytemuck::{Pod, Zeroable};
@@ -75,7 +73,6 @@ pub struct Gpu {
 
 pub const WHITE: usize = 0;
 
-/// The fixed-function blend passes for a mode, on premultiplied color.
 fn blend_states(b: Blend) -> Vec<wgpu::BlendState> {
     use wgpu::{BlendComponent as C, BlendFactor as F, BlendOperation as O};
     let c = |src_factor, dst_factor| C { src_factor, dst_factor, operation: O::Add };
@@ -84,12 +81,13 @@ fn blend_states(b: Blend) -> Vec<wgpu::BlendState> {
         Blend::Normal => vec![wgpu::BlendState { color: over, alpha: over }],
         Blend::Add => vec![wgpu::BlendState { color: c(F::One, F::One), alpha: c(F::One, F::One) }],
         Blend::Screen => vec![wgpu::BlendState { color: c(F::One, F::OneMinusSrc), alpha: over }],
-        // s*d + d*(1-sa) + s*(1-da) needs two passes: the multiply with alpha held, then the source
-        // where nothing was below
-        Blend::Multiply => vec![
-            wgpu::BlendState { color: c(F::Dst, F::OneMinusSrcAlpha), alpha: c(F::Zero, F::One) },
-            wgpu::BlendState { color: c(F::OneMinusDstAlpha, F::One), alpha: c(F::OneMinusDstAlpha, F::One) },
-        ],
+        Blend::Multiply => {
+            let multiply_holding_alpha =
+                wgpu::BlendState { color: c(F::Dst, F::OneMinusSrcAlpha), alpha: c(F::Zero, F::One) };
+            let source_where_nothing_was_below =
+                wgpu::BlendState { color: c(F::OneMinusDstAlpha, F::One), alpha: c(F::OneMinusDstAlpha, F::One) };
+            vec![multiply_holding_alpha, source_where_nothing_was_below]
+        }
     }
 }
 
@@ -105,43 +103,207 @@ pub fn check_wgsl(src: &str, what: &str) -> Result<()> {
     Ok(())
 }
 
+fn request_device() -> Result<(wgpu::Device, wgpu::Queue, wgpu::AdapterInfo, wgpu::Limits)> {
+    let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
+    let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+        power_preference: wgpu::PowerPreference::HighPerformance,
+        force_fallback_adapter: false,
+        compatible_surface: None,
+        apply_limit_buckets: false,
+    }))
+    .map_err(|e| {
+        anyhow!(
+            "no GPU adapter found ({e}). On a Linux machine without a GPU, install a software Vulkan driver \
+             (Debian/Ubuntu: apt install mesa-vulkan-drivers)"
+        )
+    })?;
+    let info = adapter.get_info();
+    let al = adapter.limits();
+    let limits = wgpu::Limits {
+        max_texture_dimension_2d: al.max_texture_dimension_2d,
+        max_buffer_size: al.max_buffer_size,
+        max_storage_buffer_binding_size: al.max_storage_buffer_binding_size,
+        ..wgpu::Limits::downlevel_defaults()
+    }
+    .or_worse_values_from(&al);
+    let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+        label: Some("yehi"),
+        required_features: wgpu::Features::empty(),
+        required_limits: limits.clone(),
+        ..Default::default()
+    }))?;
+    device.on_uncaptured_error(Arc::new(move |e: wgpu::Error| {
+        eprintln!("GPU error: {e}");
+        std::process::exit(2);
+    }));
+    Ok((device, queue, info, limits))
+}
+
+struct Layouts {
+    globals: wgpu::BindGroupLayout,
+    tex: wgpu::BindGroupLayout,
+    shader: wgpu::BindGroupLayout,
+    convert: wgpu::BindGroupLayout,
+}
+
+fn bind_group_layouts(device: &wgpu::Device) -> Layouts {
+    let tex_entry = |binding| wgpu::BindGroupLayoutEntry {
+        binding,
+        visibility: wgpu::ShaderStages::FRAGMENT | wgpu::ShaderStages::COMPUTE,
+        ty: wgpu::BindingType::Texture {
+            sample_type: wgpu::TextureSampleType::Float { filterable: true },
+            view_dimension: wgpu::TextureViewDimension::D2,
+            multisampled: false,
+        },
+        count: None,
+    };
+    let uniform_entry = |binding, dynamic| wgpu::BindGroupLayoutEntry {
+        binding,
+        visibility: wgpu::ShaderStages::VERTEX | wgpu::ShaderStages::FRAGMENT | wgpu::ShaderStages::COMPUTE,
+        ty: wgpu::BindingType::Buffer {
+            ty: wgpu::BufferBindingType::Uniform,
+            has_dynamic_offset: dynamic,
+            min_binding_size: None,
+        },
+        count: None,
+    };
+    let sampler_entry = |binding| wgpu::BindGroupLayoutEntry {
+        binding,
+        visibility: wgpu::ShaderStages::FRAGMENT,
+        ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+        count: None,
+    };
+    let globals_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        label: Some("globals"),
+        entries: &[uniform_entry(0, false), sampler_entry(1)],
+    });
+    let tex_layout = device
+        .create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor { label: Some("tex"), entries: &[tex_entry(0)] });
+    let shader_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        label: Some("shader layer"),
+        entries: &[uniform_entry(0, true), tex_entry(1), sampler_entry(2)],
+    });
+    let convert_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        label: Some("convert"),
+        entries: &[
+            wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::COMPUTE,
+                ty: wgpu::BindingType::Texture {
+                    sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                    view_dimension: wgpu::TextureViewDimension::D2,
+                    multisampled: false,
+                },
+                count: None,
+            },
+            wgpu::BindGroupLayoutEntry {
+                binding: 1,
+                visibility: wgpu::ShaderStages::COMPUTE,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Storage { read_only: false },
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            },
+            uniform_entry(2, false),
+        ],
+    });
+    Layouts { globals: globals_layout, tex: tex_layout, shader: shader_layout, convert: convert_layout }
+}
+
+fn composite_pipelines(
+    device: &wgpu::Device,
+    globals_layout: &wgpu::BindGroupLayout,
+    tex_layout: &wgpu::BindGroupLayout,
+) -> Result<HashMap<Blend, Vec<wgpu::RenderPipeline>>> {
+    let composite_src = include_str!("shaders/composite.wgsl");
+    check_wgsl(composite_src, "composite.wgsl")?;
+    let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: Some("composite"),
+        source: wgpu::ShaderSource::Wgsl(composite_src.into()),
+    });
+    let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+        label: Some("composite"),
+        bind_group_layouts: &[Some(globals_layout), Some(tex_layout), Some(tex_layout)],
+        immediate_size: 0,
+    });
+    let attrs = wgpu::vertex_attr_array![0 => Float32x4, 1 => Float32x4, 2 => Float32x4, 3 => Float32x4, 4 => Float32x4,
+                                         5 => Float32x4, 6 => Float32x4, 7 => Float32x4, 8 => Float32x4, 9 => Float32x4];
+    let mut composite = HashMap::new();
+    for b in BLENDS {
+        let ps = blend_states(b)
+            .into_iter()
+            .map(|bs| {
+                device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                    label: Some("composite"),
+                    layout: Some(&layout),
+                    vertex: wgpu::VertexState {
+                        module: &module,
+                        entry_point: Some("vs"),
+                        compilation_options: wgpu::PipelineCompilationOptions::default(),
+                        buffers: &[Some(wgpu::VertexBufferLayout {
+                            array_stride: std::mem::size_of::<Inst>() as u64,
+                            step_mode: wgpu::VertexStepMode::Instance,
+                            attributes: &attrs,
+                        })],
+                    },
+                    primitive: wgpu::PrimitiveState::default(),
+                    depth_stencil: None,
+                    multisample: wgpu::MultisampleState::default(),
+                    fragment: Some(wgpu::FragmentState {
+                        module: &module,
+                        entry_point: Some("fs"),
+                        compilation_options: wgpu::PipelineCompilationOptions::default(),
+                        targets: &[Some(wgpu::ColorTargetState {
+                            format: TARGET,
+                            blend: Some(bs),
+                            write_mask: wgpu::ColorWrites::ALL,
+                        })],
+                    }),
+                    multiview_mask: None,
+                    cache: None,
+                })
+            })
+            .collect();
+        composite.insert(b, ps);
+    }
+    Ok(composite)
+}
+
+fn convert_pipelines(
+    device: &wgpu::Device,
+    convert_layout: &wgpu::BindGroupLayout,
+) -> Result<(wgpu::ComputePipeline, wgpu::ComputePipeline)> {
+    let convert_src = include_str!("shaders/convert.wgsl");
+    check_wgsl(convert_src, "convert.wgsl")?;
+    let cmod = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: Some("convert"),
+        source: wgpu::ShaderSource::Wgsl(convert_src.into()),
+    });
+    let clayout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+        label: Some("convert"),
+        bind_group_layouts: &[Some(convert_layout)],
+        immediate_size: 0,
+    });
+    let compute = |entry: &str| {
+        device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some(entry),
+            layout: Some(&clayout),
+            module: &cmod,
+            entry_point: Some(entry),
+            compilation_options: wgpu::PipelineCompilationOptions::default(),
+            cache: None,
+        })
+    };
+    let yuv = compute("yuv");
+    let rgba = compute("rgba");
+    Ok((yuv, rgba))
+}
+
 impl Gpu {
     pub fn new() -> Result<Gpu> {
-        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
-        let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-            power_preference: wgpu::PowerPreference::HighPerformance,
-            force_fallback_adapter: false,
-            compatible_surface: None,
-            apply_limit_buckets: false,
-        }))
-        .map_err(|e| {
-            anyhow!(
-                "no GPU adapter found ({e}). On a Linux machine without a GPU, install a software Vulkan driver \
-                 (Debian/Ubuntu: apt install mesa-vulkan-drivers)"
-            )
-        })?;
-        let info = adapter.get_info();
-        let al = adapter.limits();
-        let limits = wgpu::Limits {
-            max_texture_dimension_2d: al.max_texture_dimension_2d,
-            max_buffer_size: al.max_buffer_size,
-            max_storage_buffer_binding_size: al.max_storage_buffer_binding_size,
-            ..wgpu::Limits::downlevel_defaults()
-        }
-        // old software drivers (Mesa 21's lavapipe) report less than the downlevel defaults in places yehi
-        // doesn't need them
-        .or_worse_values_from(&al);
-        let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
-            label: Some("yehi"),
-            required_features: wgpu::Features::empty(),
-            required_limits: limits.clone(),
-            ..Default::default()
-        }))?;
-        device.on_uncaptured_error(Arc::new(move |e: wgpu::Error| {
-            eprintln!("GPU error: {e}");
-            std::process::exit(2);
-        }));
-
+        let (device, queue, info, limits) = request_device()?;
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("linear"),
             address_mode_u: wgpu::AddressMode::ClampToEdge,
@@ -151,147 +313,10 @@ impl Gpu {
             mipmap_filter: wgpu::MipmapFilterMode::Linear,
             ..Default::default()
         });
-        let tex_entry = |binding| wgpu::BindGroupLayoutEntry {
-            binding,
-            visibility: wgpu::ShaderStages::FRAGMENT | wgpu::ShaderStages::COMPUTE,
-            ty: wgpu::BindingType::Texture {
-                sample_type: wgpu::TextureSampleType::Float { filterable: true },
-                view_dimension: wgpu::TextureViewDimension::D2,
-                multisampled: false,
-            },
-            count: None,
-        };
-        let uniform_entry = |binding, dynamic| wgpu::BindGroupLayoutEntry {
-            binding,
-            visibility: wgpu::ShaderStages::VERTEX | wgpu::ShaderStages::FRAGMENT | wgpu::ShaderStages::COMPUTE,
-            ty: wgpu::BindingType::Buffer {
-                ty: wgpu::BufferBindingType::Uniform,
-                has_dynamic_offset: dynamic,
-                min_binding_size: None,
-            },
-            count: None,
-        };
-        let sampler_entry = |binding| wgpu::BindGroupLayoutEntry {
-            binding,
-            visibility: wgpu::ShaderStages::FRAGMENT,
-            ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
-            count: None,
-        };
-        let globals_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("globals"),
-            entries: &[uniform_entry(0, false), sampler_entry(1)],
-        });
-        let tex_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("tex"),
-            entries: &[tex_entry(0)],
-        });
-        let shader_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("shader layer"),
-            entries: &[uniform_entry(0, true), tex_entry(1), sampler_entry(2)],
-        });
-        let convert_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("convert"),
-            entries: &[
-                wgpu::BindGroupLayoutEntry {
-                    binding: 0,
-                    visibility: wgpu::ShaderStages::COMPUTE,
-                    ty: wgpu::BindingType::Texture {
-                        sample_type: wgpu::TextureSampleType::Float { filterable: false },
-                        view_dimension: wgpu::TextureViewDimension::D2,
-                        multisampled: false,
-                    },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 1,
-                    visibility: wgpu::ShaderStages::COMPUTE,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Storage { read_only: false },
-                        has_dynamic_offset: false,
-                        min_binding_size: None,
-                    },
-                    count: None,
-                },
-                uniform_entry(2, false),
-            ],
-        });
-
-        let composite_src = include_str!("shaders/composite.wgsl");
-        check_wgsl(composite_src, "composite.wgsl")?;
-        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("composite"),
-            source: wgpu::ShaderSource::Wgsl(composite_src.into()),
-        });
-        let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("composite"),
-            bind_group_layouts: &[Some(&globals_layout), Some(&tex_layout), Some(&tex_layout)],
-            immediate_size: 0,
-        });
-        let attrs = wgpu::vertex_attr_array![0 => Float32x4, 1 => Float32x4, 2 => Float32x4, 3 => Float32x4, 4 => Float32x4,
-                                             5 => Float32x4, 6 => Float32x4, 7 => Float32x4, 8 => Float32x4, 9 => Float32x4];
-        let mut composite = HashMap::new();
-        for b in BLENDS {
-            let ps = blend_states(b)
-                .into_iter()
-                .map(|bs| {
-                    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                        label: Some("composite"),
-                        layout: Some(&layout),
-                        vertex: wgpu::VertexState {
-                            module: &module,
-                            entry_point: Some("vs"),
-                            compilation_options: Default::default(),
-                            buffers: &[Some(wgpu::VertexBufferLayout {
-                                array_stride: std::mem::size_of::<Inst>() as u64,
-                                step_mode: wgpu::VertexStepMode::Instance,
-                                attributes: &attrs,
-                            })],
-                        },
-                        primitive: wgpu::PrimitiveState::default(),
-                        depth_stencil: None,
-                        multisample: wgpu::MultisampleState::default(),
-                        fragment: Some(wgpu::FragmentState {
-                            module: &module,
-                            entry_point: Some("fs"),
-                            compilation_options: Default::default(),
-                            targets: &[Some(wgpu::ColorTargetState {
-                                format: TARGET,
-                                blend: Some(bs),
-                                write_mask: wgpu::ColorWrites::ALL,
-                            })],
-                        }),
-                        multiview_mask: None,
-                        cache: None,
-                    })
-                })
-                .collect();
-            composite.insert(b, ps);
-        }
-
-        let convert_src = include_str!("shaders/convert.wgsl");
-        check_wgsl(convert_src, "convert.wgsl")?;
-        let cmod = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("convert"),
-            source: wgpu::ShaderSource::Wgsl(convert_src.into()),
-        });
-        let clayout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("convert"),
-            bind_group_layouts: &[Some(&convert_layout)],
-            immediate_size: 0,
-        });
-        let compute = |entry: &str| {
-            device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-                label: Some(entry),
-                layout: Some(&clayout),
-                module: &cmod,
-                entry_point: Some(entry),
-                compilation_options: Default::default(),
-                cache: None,
-            })
-        };
-        let yuv = compute("yuv");
-        let rgba = compute("rgba");
-
+        let Layouts { globals: globals_layout, tex: tex_layout, shader: shader_layout, convert: convert_layout } =
+            bind_group_layouts(&device);
+        let composite = composite_pipelines(&device, &globals_layout, &tex_layout)?;
+        let (yuv, rgba) = convert_pipelines(&device, &convert_layout)?;
         let uni_align = device.limits().min_uniform_buffer_offset_alignment.max(256);
         let shader_module_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("shader layer"),
@@ -337,7 +362,7 @@ impl Gpu {
     }
 
     fn add_texture(&mut self, texture: wgpu::Texture) -> usize {
-        let view = texture.create_view(&Default::default());
+        let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
         let bind = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: None,
             layout: &self.tex_layout,
@@ -470,7 +495,7 @@ impl Gpu {
                         vertex: wgpu::VertexState {
                             module: &module,
                             entry_point: Some("vs"),
-                            compilation_options: Default::default(),
+                            compilation_options: wgpu::PipelineCompilationOptions::default(),
                             buffers: &[],
                         },
                         primitive: wgpu::PrimitiveState::default(),
@@ -479,7 +504,7 @@ impl Gpu {
                         fragment: Some(wgpu::FragmentState {
                             module: &module,
                             entry_point: Some("fs"),
-                            compilation_options: Default::default(),
+                            compilation_options: wgpu::PipelineCompilationOptions::default(),
                             targets: &[Some(wgpu::ColorTargetState {
                                 format: TARGET,
                                 blend: Some(bs),
@@ -531,11 +556,8 @@ impl Gpu {
         if !ib.is_empty() {
             self.queue.write_buffer(&self.inst_buf, 0, ib);
         }
-        if uniforms.len() as u64 > self.uni_buf.size() {
-            // the shader programs' bind groups point at the old buffer; rebuild by growing in place is not possible,
-            // so the scene sizes this up front (see Scene::uniform_capacity)
-            panic!("shader uniform buffer too small");
-        }
+        // WARNING: shader bind groups point at this buffer, so it can't grow here; Scene::uniform_capacity sizes it.
+        assert!(uniforms.len() as u64 <= self.uni_buf.size(), "shader uniform buffer too small");
         if !uniforms.is_empty() {
             self.queue.write_buffer(&self.uni_buf, 0, uniforms);
         }
@@ -587,14 +609,7 @@ impl Gpu {
     }
 
     fn needs_backdrop(&self, op: &Op, target: usize) -> bool {
-        matches!(op, Op::Shader { .. }) && self.targets[target].backdrop.is_some() && self.shader_reads_backdrop(op)
-    }
-
-    fn shader_reads_backdrop(&self, op: &Op) -> bool {
-        match op {
-            Op::Shader { uoff, .. } => (*uoff & READS_BACKDROP) != 0,
-            _ => false,
-        }
+        matches!(op, Op::Shader { .. }) && self.targets[target].backdrop.is_some() && shader_reads_backdrop(op)
     }
 
     fn pass(&self, enc: &mut wgpu::CommandEncoder, target: usize, clear: Option<[f64; 4]>, ops: &[Op]) {
@@ -626,7 +641,7 @@ impl Gpu {
                     pass.set_bind_group(2, &self.textures[*mask].bind, &[]);
                     pass.set_vertex_buffer(
                         0,
-                        self.inst_buf.slice(*first as u64 * stride..(*first + *count) as u64 * stride),
+                        self.inst_buf.slice(u64::from(*first) * stride..u64::from(*first + *count) * stride),
                     );
                     for p in &self.composite[blend] {
                         pass.set_pipeline(p);
@@ -664,7 +679,7 @@ impl Gpu {
                 wgpu::BindGroupEntry { binding: 2, resource: params.as_entire_binding() },
             ],
         });
-        let mut cp = enc.begin_compute_pass(&Default::default());
+        let mut cp = enc.begin_compute_pass(&wgpu::ComputePassDescriptor::default());
         cp.set_pipeline(if yuv { &self.yuv } else { &self.rgba });
         cp.set_bind_group(0, &bind, &[]);
         if yuv {
@@ -675,8 +690,15 @@ impl Gpu {
     }
 }
 
-/// Size of one shader layer's uniform block (must match `U` in shader_layer.wgsl).
+/// Size of one shader layer's uniform block (must match `U` in `shader_layer.wgsl`).
 pub const SHADER_UNIFORM_SIZE: u64 = 5 * 16 + 16 * 16;
 /// Flag carried in a Shader op's uniform offset: the shader reads the backdrop. Offsets are 256-aligned,
 /// so the low bit is free.
 pub const READS_BACKDROP: u32 = 1;
+
+fn shader_reads_backdrop(op: &Op) -> bool {
+    match op {
+        Op::Shader { uoff, .. } => (*uoff & READS_BACKDROP) != 0,
+        _ => false,
+    }
+}

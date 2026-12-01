@@ -1,6 +1,3 @@
-//! Encoding through ffmpeg: frames arrive as raw YUV 4:2:0 on stdin, already converted on the GPU, and the
-//! fastest encoder the machine has turns them into a file. Audio is mixed in the same pass.
-
 use crate::spec::{Audio, Comp};
 use anyhow::{Context, Result, bail};
 use clap::ValueEnum;
@@ -82,7 +79,6 @@ fn encoders() -> Result<String> {
     Ok(String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
-/// Whether an encoder actually works here (a listed NVENC encoder still needs an NVIDIA GPU).
 fn works(name: &str) -> bool {
     Command::new(tool("ffmpeg"))
         .args([
@@ -103,8 +99,7 @@ fn works(name: &str) -> bool {
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .status()
-        .map(|s| s.success())
-        .unwrap_or(false)
+        .is_ok_and(|s| s.success())
 }
 
 pub fn pick(codec: Codec, pref: &str) -> Result<String> {
@@ -124,8 +119,7 @@ pub fn pick(codec: Codec, pref: &str) -> Result<String> {
         }
         "auto" | "hardware" => {
             for n in hw {
-                // VAAPI needs a device and filter setup this tool doesn't do; skip it in auto
-                if has(n) && !n.ends_with("vaapi") && works(n) {
+                if has(n) && !needs_device_setup(n) && works(n) {
                     return Ok(n.to_string());
                 }
             }
@@ -153,10 +147,10 @@ fn video_args(enc: &str, o: &Opts, comp: &Comp) -> Vec<String> {
         Quality::High => 0.3,
     };
     let bitrate = o.bitrate.clone().unwrap_or_else(|| {
-        let bps = comp.width as f64 * comp.height as f64 * comp.fps * bpp;
+        let bps = f64::from(comp.width) * f64::from(comp.height) * comp.fps * bpp;
         format!("{}k", (bps / 1000.0).round() as u64)
     });
-    let s = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+    let s = |v: &[&str]| v.iter().map(std::string::ToString::to_string).collect::<Vec<_>>();
     let mut a = s(&["-c:v", enc]);
     match enc {
         "libx264" | "libx265" => {
@@ -182,7 +176,6 @@ fn video_args(enc: &str, o: &Opts, comp: &Comp) -> Vec<String> {
         e => {
             a.extend(s(&["-b:v", &bitrate]));
             if e.contains("videotoolbox") {
-                // same quality and size here, a fifth faster
                 a.extend(s(&["-allow_sw", "1", "-prio_speed", "1"]));
             }
             if e.starts_with("hevc") {
@@ -224,44 +217,7 @@ pub fn spawn(out: &Path, comp: &Comp, audio: &[Audio], enc: &str, o: &Opts, span
         cmd.arg("-i").arg(&a.src);
     }
     if !audio.is_empty() {
-        let mut graph = String::new();
-        for (k, a) in audio.iter().enumerate() {
-            let dur = a.duration.unwrap_or(duration - a.start).max(0.0);
-            // a sound starting before the video does is cut to the part from 0 on
-            let early = (-a.start).max(0.0);
-            graph += &format!(
-                "[{}:a]atrim=start={}:duration={dur},asetpts=PTS-STARTPTS,aresample=48000,volume={}",
-                k + 1,
-                a.trim,
-                a.volume
-            );
-            if a.fade_in > 0.0 {
-                graph += &format!(",afade=t=in:d={}", a.fade_in);
-            }
-            if a.fade_out > 0.0 {
-                graph += &format!(",afade=t=out:st={}:d={}", (dur - a.fade_out).max(0.0), a.fade_out);
-            }
-            if early > 0.0 {
-                graph += &format!(",atrim=start={early}");
-            }
-            // placed on the timeline by timestamp, the gap before it filled with silence (adelay drops its
-            // delay when the input was trimmed)
-            graph += &format!(",asetpts=N/SR/TB+{}/TB,aresample=async=1:first_pts=0[a{k}];", a.start.max(0.0));
-        }
-        for k in 0..audio.len() {
-            graph += &format!("[a{k}]");
-        }
-        graph += &format!(
-            "amix=inputs={}:normalize=0:dropout_transition=0,apad=whole_dur={},atrim=start={}:end={},asetpts=N/SR/TB",
-            audio.len(),
-            span.1,
-            span.0,
-            span.1
-        );
-        if let Some(l) = comp.loudness {
-            graph += &format!(",loudnorm=I={l}:TP=-1.5:LRA=11,aresample=48000");
-        }
-        graph += "[aout]";
+        let graph = audio_graph(audio, comp.loudness, duration, span);
         cmd.args(["-filter_complex", &graph, "-map", "0:v", "-map", "[aout]"]);
         if enc.starts_with("prores") {
             cmd.args(["-c:a", "pcm_s16le"]);
@@ -278,4 +234,45 @@ pub fn spawn(out: &Path, comp: &Comp, audio: &[Audio], enc: &str, o: &Opts, span
     cmd.arg(out);
     cmd.stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::piped());
     cmd.spawn().with_context(|| missing("ffmpeg"))
+}
+
+fn audio_filters(index: usize, audio: &crate::spec::Audio, duration: f64) -> String {
+    let dur = audio.duration.unwrap_or(duration - audio.start).max(0.0);
+    let seconds_before_video = (-audio.start).max(0.0);
+    let mut filters = vec![
+        format!("[{}:a]atrim=start={}:duration={dur}", index + 1, audio.trim),
+        "asetpts=PTS-STARTPTS".to_string(),
+        "aresample=48000".to_string(),
+        format!("volume={}", audio.volume),
+    ];
+    if audio.fade_in > 0.0 {
+        filters.push(format!("afade=t=in:d={}", audio.fade_in));
+    }
+    if audio.fade_out > 0.0 {
+        filters.push(format!("afade=t=out:st={}:d={}", (dur - audio.fade_out).max(0.0), audio.fade_out));
+    }
+    if seconds_before_video > 0.0 {
+        filters.push(format!("atrim=start={seconds_before_video}"));
+    }
+    filters.push(format!("asetpts=N/SR/TB+{}/TB", audio.start.max(0.0)));
+    filters.push("aresample=async=1:first_pts=0".to_string());
+    format!("{}[a{index}];", filters.join(","))
+}
+
+fn audio_graph(audio: &[crate::spec::Audio], loudness: Option<f64>, duration: f64, span: (f64, f64)) -> String {
+    let tracks: String = audio.iter().enumerate().map(|(index, a)| audio_filters(index, a, duration)).collect();
+    let inputs = (0..audio.len()).map(|index| format!("[a{index}]")).collect::<Vec<_>>().concat();
+    let mix = format!(
+        "amix=inputs={}:normalize=0:dropout_transition=0,apad=whole_dur={},atrim=start={}:end={},asetpts=N/SR/TB",
+        audio.len(),
+        span.1,
+        span.0,
+        span.1
+    );
+    let level = loudness.map(|l| format!(",loudnorm=I={l}:TP=-1.5:LRA=11,aresample=48000")).unwrap_or_default();
+    format!("{tracks}{inputs}{mix}{level}[aout]")
+}
+
+fn needs_device_setup(encoder: &str) -> bool {
+    encoder.ends_with("vaapi")
 }

@@ -1,6 +1,3 @@
-//! Fonts, shaping, and the glyph atlas. Text is shaped once at load; each frame only moves glyph quads,
-//! so tracking and per-glyph animation cost nothing extra.
-
 use crate::spec::{Align, FontRef};
 use anyhow::{Result, anyhow};
 use std::collections::HashMap;
@@ -158,7 +155,6 @@ impl Atlas {
             }
             let alpha: Vec<u8> = match img.content {
                 Content::Mask => img.data,
-                // colour glyphs (emoji) are drawn as their coverage in the text colour
                 Content::Color => img.data.chunks(4).map(|p| p[3]).collect(),
                 Content::SubpixelMask => img.data.chunks(4).map(|p| p[1]).collect(),
             };
@@ -224,16 +220,16 @@ pub fn layout(
         let mut glyphs = Vec::new();
         let mut pen = 0.0f32;
         let mut cluster = 0u32;
-        let mut sh = shaper.builder(f).size(size).build();
-        sh.add_str(line);
-        let mut shaped = Vec::new();
-        sh.shape_with(|c| {
+        let mut shaping = shaper.builder(f).size(size).build();
+        shaping.add_str(line);
+        let mut runs = Vec::new();
+        shaping.shape_with(|c| {
             for g in c.glyphs {
-                shaped.push((g.id, g.x, g.y, g.advance, cluster));
+                runs.push((g.id, g.x, g.y, g.advance, cluster));
             }
             cluster += 1;
         });
-        for (id, gx, gy, adv, cl) in shaped {
+        for (id, gx, gy, adv, cl) in runs {
             if let Some(a) = atlas.glyph(fonts, font, size, oversample, id) {
                 glyphs.push(PlacedGlyph { atlas: a, x: pen + gx, y: -gy, cluster: cl, index });
                 index += 1;
@@ -248,13 +244,9 @@ pub fn layout(
 impl TextLayout {
     /// The layout box (width, height) at a tracking in pixels.
     pub fn box_size(&self, track: f32) -> (f32, f32) {
-        let w = self.lines.iter().map(|l| self.line_width(l, track)).fold(0.0, f32::max);
+        let w = self.lines.iter().map(|l| line_width(l, track)).fold(0.0, f32::max);
         let h = self.ascent + self.descent + self.line_pitch * (self.lines.len().saturating_sub(1)) as f32;
         (w, h)
-    }
-
-    fn line_width(&self, l: &Line, track: f32) -> f32 {
-        l.advance + track * l.clusters.saturating_sub(1) as f32
     }
 
     /// Glyph quads at a tracking in pixels, in layout-box coordinates.
@@ -262,7 +254,7 @@ impl TextLayout {
         let (bw, bh) = self.box_size(track);
         let mut out = Vec::new();
         for (li, l) in self.lines.iter().enumerate() {
-            let lw = self.line_width(l, track);
+            let lw = line_width(l, track);
             let x0 = match self.align {
                 Align::Left => 0.0,
                 Align::Center => (bw - lw) / 2.0,
@@ -283,4 +275,8 @@ impl TextLayout {
         }
         (out, bw, bh)
     }
+}
+
+fn line_width(line: &Line, track: f32) -> f32 {
+    line.advance + track * line.clusters.saturating_sub(1) as f32
 }

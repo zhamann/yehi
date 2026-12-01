@@ -1,7 +1,3 @@
-// The finished frame, converted on the GPU so the CPU only copies bytes:
-// yuv: planar 4:2:0 BT.709 limited range (what encoders want), each invocation one 8x2 block;
-// rgba: 8-bit straight RGBA for stills.
-
 struct Params { width: u32, height: u32, frame: u32, _pad: u32 }
 @group(0) @binding(0) var src: texture_2d<f32>;
 @group(0) @binding(1) var<storage, read_write> dst: array<u32>;
@@ -16,7 +12,6 @@ fn hash(x: u32, y: u32, f: u32) -> f32 {
 
 fn px(x: u32, y: u32) -> vec3f {
     let c = textureLoad(src, vec2u(x, y), 0);
-    // flatten onto black; dither by a fraction of a code value so gradients don't band
     let d = (hash(x, y, p.frame) - 0.5) / 255.0;
     return clamp(c.rgb + vec3f(d), vec3f(0.0), vec3f(1.0));
 }

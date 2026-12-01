@@ -1,5 +1,3 @@
-// Prelude for shader layers. The layer's code becomes the body of user_main; see docs/spec.md.
-
 struct U {
     m: vec4f,
     t_size: vec4f,
@@ -19,12 +17,10 @@ struct U {
 @group(0) @binding(1) var backdrop_tex: texture_2d<f32>;
 @group(0) @binding(2) var backdrop_samp: sampler;
 
-/// What's been drawn below this layer, premultiplied, at a pixel position.
 fn backdrop(px: vec2f) -> vec4f {
     return textureSampleLevel(backdrop_tex, backdrop_samp, px / u.res, 0.0);
 }
 
-/// A stable 0..1 hash of a 2D point.
 fn hash(p: vec2f) -> f32 {
     var q = vec2u(vec2i(floor(p)));
     var h = q.x * 374761393u + q.y * 668265263u;
@@ -33,7 +29,6 @@ fn hash(p: vec2f) -> f32 {
     return f32(h & 0xffffffu) / 16777215.0;
 }
 
-/// Smooth value noise in 0..1.
 fn noise(p: vec2f) -> f32 {
     let i = floor(p);
     let f = fract(p);

@@ -1,0 +1,3 @@
+disallowed-methods = [
+    { path = "std::thread::sleep", reason = "wait on a condition or a channel, not a fixed time" },
+]

@@ -1,5 +1,3 @@
-//! The JSON spec an agent writes, and the validated composition built from it.
-
 use crate::anim::{AnimColor, AnimF, AnimV2, parse_hex};
 use anyhow::{Context, Result, anyhow, bail};
 use serde::Deserialize;
@@ -71,7 +69,6 @@ struct LayerJson {
     reveal: Option<RevealJson>,
     mask: Option<MaskJson>,
     size: Option<AnimV2>,
-    // image / video
     src: Option<String>,
     fit: Option<String>,
     tint: Option<AnimColor>,
@@ -80,7 +77,6 @@ struct LayerJson {
     looped: Option<bool>,
     volume: Option<f64>,
     muted: Option<bool>,
-    // text
     text: Option<String>,
     font: Option<String>,
     font_size: Option<f64>,
@@ -95,13 +91,10 @@ struct LayerJson {
     text_box: Option<String>,
     glyphs: Option<GlyphsJson>,
     oversample: Option<f64>,
-    // shapes
     radius: Option<AnimF>,
-    // shader
     code: Option<String>,
     effect: Option<String>,
     params: Option<BTreeMap<String, Value>>,
-    // group
     layers: Option<Vec<LayerJson>>,
     isolate: Option<bool>,
 }
@@ -134,8 +127,6 @@ struct GlyphsJson {
     scale: Option<AnimV2>,
     rotation: Option<AnimF>,
 }
-
-// ------------------------------------------------------------------ the validated model
 
 pub struct Comp {
     pub width: u32,
@@ -295,8 +286,6 @@ pub struct ShaderSpec {
     pub size: Option<AnimV2>,
 }
 
-// ------------------------------------------------------------------ loading
-
 pub fn load(path: &Path) -> Result<Comp> {
     let text = std::fs::read_to_string(path).with_context(|| format!("can't read {}", path.display()))?;
     let dir = path.parent().map(Path::to_path_buf).unwrap_or_default();
@@ -453,114 +442,79 @@ impl Builder {
         out
     }
 
-    fn layer(&mut self, l: LayerJson, at: &str, parent_dur: f64) -> Result<Option<Layer>> {
-        let kind = l.kind.as_str();
-        let ok = allowed(kind)
-            .ok_or_else(|| anyhow!("unknown type `{kind}`; use image, video, text, rect, ellipse, shader or group"))?;
-        let a = if kind.starts_with(['a', 'e', 'i', 'o', 'u']) { "an" } else { "a" };
-        for f in l.present() {
-            if !ok.contains(&f) && !COMMON.contains(&f) {
-                bail!("`{f}` doesn't apply to {a} {kind} layer; {a} {kind} layer takes {}", ok.join(", "));
+    fn parse_mask(&mut self, mask: Option<MaskJson>, at: &str) -> Result<Option<Mask>> {
+        let Some(m) = mask else {
+            return Ok(None);
+        };
+        let mode = match m.mode.as_deref().unwrap_or("alpha") {
+            "alpha" => MaskMode::Alpha,
+            "luma" => MaskMode::Luma,
+            "invert_alpha" => MaskMode::InvertAlpha,
+            "invert_luma" => MaskMode::InvertLuma,
+            o => bail!("unknown mask mode `{o}`; use alpha, luma, invert_alpha or invert_luma"),
+        };
+        Ok(Some(Mask { src: self.asset(&m.src, &format!("{at}.mask.src")), mode, rect: m.rect }))
+    }
+
+    fn font_ref(
+        &mut self,
+        font: Option<String>,
+        weight: Option<u16>,
+        style: Option<&str>,
+        at: &str,
+    ) -> Result<FontRef> {
+        let Some(f) = font else {
+            bail!("a text layer needs `font`: a font file path (.ttf/.otf) or an installed family name")
+        };
+        let lower = f.to_ascii_lowercase();
+        if [".ttf", ".otf", ".ttc", ".otc"].iter().any(|e| lower.ends_with(e)) {
+            if weight.is_some() || style.is_some() {
+                bail!(
+                    "`font_weight` and `font_style` apply only when `font` is a family name; a font file is one weight and style, so point `font` at the file you want"
+                );
             }
+            return Ok(FontRef::File(self.asset(&f, &format!("{at}.font"))));
         }
-        let glyph_vars = [
-            ("position", l.position.as_ref().is_some_and(AnimV2::reads_glyph_vars)),
-            ("anchor", l.anchor.as_ref().is_some_and(AnimV2::reads_glyph_vars)),
-            ("scale", l.scale.as_ref().is_some_and(AnimV2::reads_glyph_vars)),
-            ("rotation", l.rotation.as_ref().is_some_and(AnimF::reads_glyph_vars)),
-            ("opacity", l.opacity.as_ref().is_some_and(AnimF::reads_glyph_vars)),
-            ("size", l.size.as_ref().is_some_and(AnimV2::reads_glyph_vars)),
-            ("tint", l.tint.as_ref().is_some_and(AnimColor::reads_glyph_vars)),
-            ("color", l.color.as_ref().is_some_and(AnimColor::reads_glyph_vars)),
-            ("tracking", l.tracking.as_ref().is_some_and(AnimF::reads_glyph_vars)),
-            ("radius", l.radius.as_ref().is_some_and(AnimF::reads_glyph_vars)),
-            ("reveal.progress", l.reveal.as_ref().is_some_and(|r| r.progress.reads_glyph_vars())),
-        ];
-        for (f, reads) in glyph_vars {
-            if reads {
-                bail!("`{f}` reads `i` or `n`, which exist only in a text layer's `glyphs`");
-            }
+        let italic = match style {
+            None | Some("normal") => false,
+            Some("italic") => true,
+            Some(o) => bail!("font_style must be normal or italic, got `{o}`"),
+        };
+        let weight = weight.unwrap_or(400);
+        if !(100..=900).contains(&weight) {
+            bail!("font_weight must be from 100 to 900, got {weight}");
         }
-        let path = match &l.name {
-            Some(n) => format!("{at} ({n})"),
-            None => at.to_string(),
-        };
-        let start = l.start.unwrap_or(0.0);
-        let duration = match (l.duration, l.end) {
-            (Some(_), Some(_)) => bail!("give `duration` or `end`, not both"),
-            (Some(d), None) => d,
-            (None, Some(e)) => e - start,
-            (None, None) => parent_dur - start,
-        };
-        let blend = match l.blend.as_deref() {
-            None => None,
-            Some("normal") => Some(Blend::Normal),
-            Some("add") => Some(Blend::Add),
-            Some("multiply") => Some(Blend::Multiply),
-            Some("screen") => Some(Blend::Screen),
-            Some(b) => bail!("unknown blend `{b}`; use normal, add, multiply or screen"),
-        };
-        let clip = match &l.clip {
-            None => None,
-            Some(Value::Array(a)) if a.len() == 4 => {
-                let c = [
-                    AnimF::from_value(&a[0]).context("clip x")?,
-                    AnimF::from_value(&a[1]).context("clip y")?,
-                    AnimF::from_value(&a[2]).context("clip width")?,
-                    AnimF::from_value(&a[3]).context("clip height")?,
-                ];
-                if c.iter().any(AnimF::reads_glyph_vars) {
-                    bail!("`clip` reads `i` or `n`, which exist only in a text layer's `glyphs`");
-                }
-                Some(c)
-            }
-            Some(v) => bail!("clip must be [x, y, width, height] in the parent's coordinates, got {v}"),
-        };
-        let reveal = l.reveal.map(|r| Reveal {
-            progress: r.progress,
-            angle: r.angle.unwrap_or(0.0),
-            softness: r.softness.unwrap_or(0.0),
-        });
-        let mask = match l.mask {
-            None => None,
-            Some(m) => {
-                let mode = match m.mode.as_deref().unwrap_or("alpha") {
-                    "alpha" => MaskMode::Alpha,
-                    "luma" => MaskMode::Luma,
-                    "invert_alpha" => MaskMode::InvertAlpha,
-                    "invert_luma" => MaskMode::InvertLuma,
-                    o => bail!("unknown mask mode `{o}`; use alpha, luma, invert_alpha or invert_luma"),
-                };
-                Some(Mask { src: self.asset(&m.src, &format!("{at}.mask.src")), mode, rect: m.rect })
-            }
-        };
-        let fit = |f: Option<&str>| -> Result<Fit> {
-            Ok(match f.unwrap_or("fill") {
-                "fill" => Fit::Fill,
-                "contain" => Fit::Contain,
-                "cover" => Fit::Cover,
-                o => bail!("unknown fit `{o}`; use fill, contain or cover"),
-            })
-        };
+        Ok(FontRef::Family { name: f, weight, italic })
+    }
+
+    fn layer_kind(
+        &mut self,
+        kind: &str,
+        l: &mut LayerJson,
+        at: &str,
+        duration: f64,
+        has_clip_reveal_or_mask: bool,
+        has_reveal_or_mask: bool,
+    ) -> Result<Kind> {
         let need =
             |v: Option<&str>, what: &str| v.map(str::to_string).ok_or_else(|| anyhow!("a {kind} layer needs `{what}`"));
-        let k = match kind {
+        Ok(match kind {
             "image" => {
                 let src = need(l.src.as_deref(), "src")?;
                 Kind::Image {
                     src: self.asset(&src, &format!("{at}.src")),
-                    size: l.size,
-                    fit: fit(l.fit.as_deref())?,
-                    tint: l.tint,
+                    size: l.size.take(),
+                    fit: parse_fit(l.fit.as_deref())?,
+                    tint: l.tint.take(),
                 }
             }
             "video" => {
                 let src = need(l.src.as_deref(), "src")?;
                 Kind::Video {
                     src: self.asset(&src, &format!("{at}.src")),
-                    size: l.size,
-                    fit: fit(l.fit.as_deref())?,
-                    tint: l.tint,
+                    size: l.size.take(),
+                    fit: parse_fit(l.fit.as_deref())?,
+                    tint: l.tint.take(),
                     trim: l.trim.unwrap_or(0.0),
                     looped: l.looped.unwrap_or(false),
                     volume: l.volume.unwrap_or(1.0),
@@ -569,151 +523,83 @@ impl Builder {
             }
             "text" => {
                 let text = need(l.text.as_deref(), "text")?;
-                let font = match l.font {
-                    None => {
-                        bail!("a text layer needs `font`: a font file path (.ttf/.otf) or an installed family name")
-                    }
-                    Some(f) => {
-                        let lower = f.to_ascii_lowercase();
-                        if [".ttf", ".otf", ".ttc", ".otc"].iter().any(|e| lower.ends_with(e)) {
-                            if l.font_weight.is_some() || l.font_style.is_some() {
-                                bail!(
-                                    "`font_weight` and `font_style` apply only when `font` is a family name; a font file is one weight and style, so point `font` at the file you want"
-                                );
-                            }
-                            FontRef::File(self.asset(&f, &format!("{at}.font")))
-                        } else {
-                            let italic = match l.font_style.as_deref() {
-                                None | Some("normal") => false,
-                                Some("italic") => true,
-                                Some(o) => bail!("font_style must be normal or italic, got `{o}`"),
-                            };
-                            let weight = l.font_weight.unwrap_or(400);
-                            if !(100..=900).contains(&weight) {
-                                bail!("font_weight must be from 100 to 900, got {weight}");
-                            }
-                            FontRef::Family { name: f, weight, italic }
-                        }
-                    }
-                };
-                let align = match l.align.as_deref().unwrap_or("center") {
-                    "left" => Align::Left,
-                    "center" => Align::Center,
-                    "right" => Align::Right,
-                    o => bail!("align must be left, center or right, got `{o}`"),
-                };
-                let ink_box = match l.text_box.as_deref().unwrap_or("layout") {
-                    "layout" => false,
-                    "ink" => true,
-                    o => bail!("box must be layout or ink, got `{o}`"),
-                };
+                let font = self.font_ref(l.font.take(), l.font_weight, l.font_style.as_deref(), at)?;
+                let align = parse_align(l.align.as_deref())?;
+                let ink_box = parse_text_box(l.text_box.as_deref())?;
                 Kind::Text(Box::new(TextSpec {
                     text,
                     font,
                     font_size: l.font_size.unwrap_or(48.0),
-                    color: l.color.unwrap_or_else(|| AnimColor::constant_rgba([1.0; 4])),
-                    tracking: l.tracking,
+                    color: l.color.take().unwrap_or_else(|| AnimColor::constant_rgba([1.0; 4])),
+                    tracking: l.tracking.take(),
                     line_height: l.line_height.unwrap_or(1.2),
                     align,
                     max_width: l.max_width,
                     ink_box,
-                    glyphs: l.glyphs.map(|g| Glyphs {
-                        offset: g.offset,
-                        opacity: g.opacity,
-                        scale: g.scale,
-                        rotation: g.rotation,
-                    }),
-                    oversample: match l.oversample.unwrap_or(1.0) {
-                        o if (0.25..=8.0).contains(&o) => o,
-                        o => bail!("oversample must be from 0.25 to 8, got {o}"),
-                    },
+                    glyphs: l.glyphs.take().map(Glyphs::from),
+                    oversample: parse_oversample(l.oversample)?,
                 }))
             }
             "rect" | "ellipse" => {
-                let size = l.size.ok_or_else(|| anyhow!("a {kind} layer needs `size`: [width, height]"))?;
-                let color = l.color.unwrap_or_else(|| AnimColor::constant_rgba([1.0; 4]));
+                let size = l.size.take().ok_or_else(|| anyhow!("a {kind} layer needs `size`: [width, height]"))?;
+                let color = l.color.take().unwrap_or_else(|| AnimColor::constant_rgba([1.0; 4]));
                 if kind == "rect" {
-                    Kind::Rect { size, color, radius: l.radius }
+                    Kind::Rect { size, color, radius: l.radius.take() }
                 } else {
                     Kind::Ellipse { size, color }
                 }
             }
             "shader" => {
-                if clip.is_some() || reveal.is_some() || mask.is_some() {
+                if has_clip_reveal_or_mask {
                     bail!(
                         "clip, reveal and mask don't apply to a shader layer; put it in a group with `isolate: true` and set them there"
                     );
                 }
-                let (code, premultiplied) = match (l.code, l.effect.as_deref()) {
-                    (Some(_), Some(_)) => bail!("give `code` or `effect`, not both"),
-                    (Some(c), None) => (c, false),
-                    (None, Some(e)) => (
-                        crate::effects::code(e)
-                            .ok_or_else(|| {
-                                anyhow!("unknown effect `{e}`; built in: {}", crate::effects::NAMES.join(", "))
-                            })?
-                            .to_string(),
-                        true,
-                    ),
-                    (None, None) => bail!("a shader layer needs `code` (WGSL) or `effect` (a built-in name)"),
-                };
-                let mut params = Vec::new();
-                let defaults = l.effect.as_deref().map(crate::effects::defaults).unwrap_or_default();
-                let mut given = l.params.unwrap_or_default();
-                if let Some(e) = l.effect.as_deref() {
-                    let names: Vec<&str> = defaults.iter().map(|(n, _)| *n).collect();
-                    if let Some(bad) = given.keys().find(|k| !names.contains(&k.as_str())) {
-                        bail!("`params.{bad}` isn't a param of the {e} effect; it takes {}", names.join(", "));
-                    }
-                }
-                for (name, v) in defaults {
-                    given.entry(name.to_string()).or_insert(v);
-                }
-                if given.len() > 16 {
-                    bail!("a shader takes at most 16 params");
-                }
-                for (name, v) in given {
-                    check_param_name(&name)?;
-                    let pv = match &v {
-                        Value::String(s) if s.starts_with('#') => ParamValue::V(
-                            parse_hex(s).with_context(|| format!("param {name}"))?.map(AnimF::Const).to_vec(),
-                        ),
-                        Value::Array(a) if (2..=4).contains(&a.len()) && !a.iter().all(|k| k.get("t").is_some()) => {
-                            ParamValue::V(
-                                a.iter()
-                                    .map(AnimF::from_value)
-                                    .collect::<Result<_>>()
-                                    .with_context(|| format!("param {name}"))?,
-                            )
-                        }
-                        _ => ParamValue::F(AnimF::from_value(&v).with_context(|| format!("param {name}"))?),
-                    };
-                    let reads = match &pv {
-                        ParamValue::F(a) => a.reads_glyph_vars(),
-                        ParamValue::V(c) => c.iter().any(AnimF::reads_glyph_vars),
-                    };
-                    if reads {
-                        bail!("`params.{name}` reads `i` or `n`, which exist only in a text layer's `glyphs`");
-                    }
-                    params.push((name, pv));
-                }
-                Kind::Shader(Box::new(ShaderSpec { code, premultiplied, params, size: l.size }))
+                shader_kind(l.code.take(), l.effect.as_deref(), l.params.take(), l.size.take())?
             }
             "group" => {
-                let children = l.layers.unwrap_or_default();
+                let children = l.layers.take().unwrap_or_default();
                 let layers = self.layers(children, &format!("{at}.layers"), duration);
                 let isolate = l.isolate.unwrap_or(false);
-                if !isolate && (reveal.is_some() || mask.is_some()) {
+                if !isolate && has_reveal_or_mask {
                     bail!(
                         "reveal and mask on a group need `isolate: true` (the group is drawn to its own layer first)"
                     );
                 }
-                Kind::Group { layers, size: l.size, isolate }
+                Kind::Group { layers, size: l.size.take(), isolate }
             }
             _ => unreachable!(),
+        })
+    }
+
+    fn layer(&mut self, mut l: LayerJson, at: &str, parent_dur: f64) -> Result<Option<Layer>> {
+        let kind = l.kind.clone();
+        let kind = kind.as_str();
+        check_fields(&l, kind)?;
+        let path = match &l.name {
+            Some(n) => format!("{at} ({n})"),
+            None => at.to_string(),
         };
+        let start = l.start.unwrap_or(0.0);
+        let duration = layer_duration(l.duration, l.end, start, parent_dur)?;
+        let blend = parse_blend(l.blend.as_deref())?;
+        let clip = parse_clip(l.clip.as_ref())?;
+        let reveal = l.reveal.take().map(|r| Reveal {
+            progress: r.progress,
+            angle: r.angle.unwrap_or(0.0),
+            softness: r.softness.unwrap_or(0.0),
+        });
+        let mask = self.parse_mask(l.mask.take(), at)?;
+        let k = self.layer_kind(
+            kind,
+            &mut l,
+            at,
+            duration,
+            clip.is_some() || reveal.is_some() || mask.is_some(),
+            reveal.is_some() || mask.is_some(),
+        )?;
         if duration <= 0.0 {
-            return Ok(None); // starts after its parent ends: never visible, though still checked above
+            return Ok(None);
         }
         let id = self.next_id;
         self.next_id += 1;
@@ -736,8 +622,175 @@ impl Builder {
     }
 }
 
-/// Names a shader's code already uses, which a param can't take.
-const SHADER_NAMES: &[&str] = &[
+fn layer_duration(duration: Option<f64>, end: Option<f64>, start: f64, parent_dur: f64) -> Result<f64> {
+    Ok(match (duration, end) {
+        (Some(_), Some(_)) => bail!("give `duration` or `end`, not both"),
+        (Some(d), None) => d,
+        (None, Some(e)) => e - start,
+        (None, None) => parent_dur - start,
+    })
+}
+
+fn parse_oversample(oversample: Option<f64>) -> Result<f64> {
+    match oversample.unwrap_or(1.0) {
+        o if (0.25..=8.0).contains(&o) => Ok(o),
+        o => bail!("oversample must be from 0.25 to 8, got {o}"),
+    }
+}
+
+impl From<GlyphsJson> for Glyphs {
+    fn from(g: GlyphsJson) -> Glyphs {
+        Glyphs { offset: g.offset, opacity: g.opacity, scale: g.scale, rotation: g.rotation }
+    }
+}
+
+fn shader_kind(
+    code: Option<String>,
+    effect: Option<&str>,
+    given: Option<BTreeMap<String, Value>>,
+    size: Option<AnimV2>,
+) -> Result<Kind> {
+    let (code, premultiplied) = match (code, effect) {
+        (Some(_), Some(_)) => bail!("give `code` or `effect`, not both"),
+        (Some(c), None) => (c, false),
+        (None, Some(e)) => (
+            crate::effects::code(e)
+                .ok_or_else(|| anyhow!("unknown effect `{e}`; built in: {}", crate::effects::NAMES.join(", ")))?
+                .to_string(),
+            true,
+        ),
+        (None, None) => bail!("a shader layer needs `code` (WGSL) or `effect` (a built-in name)"),
+    };
+    let params = shader_params(effect, given)?;
+    Ok(Kind::Shader(Box::new(ShaderSpec { code, premultiplied, params, size })))
+}
+
+fn check_fields(l: &LayerJson, kind: &str) -> Result<()> {
+    let ok = allowed(kind)
+        .ok_or_else(|| anyhow!("unknown type `{kind}`; use image, video, text, rect, ellipse, shader or group"))?;
+    let a = if kind.starts_with(['a', 'e', 'i', 'o', 'u']) { "an" } else { "a" };
+    for f in l.present() {
+        if !ok.contains(&f) && !COMMON.contains(&f) {
+            bail!("`{f}` doesn't apply to {a} {kind} layer; {a} {kind} layer takes {}", ok.join(", "));
+        }
+    }
+    let glyph_vars = [
+        ("position", l.position.as_ref().is_some_and(AnimV2::reads_glyph_vars)),
+        ("anchor", l.anchor.as_ref().is_some_and(AnimV2::reads_glyph_vars)),
+        ("scale", l.scale.as_ref().is_some_and(AnimV2::reads_glyph_vars)),
+        ("rotation", l.rotation.as_ref().is_some_and(AnimF::reads_glyph_vars)),
+        ("opacity", l.opacity.as_ref().is_some_and(AnimF::reads_glyph_vars)),
+        ("size", l.size.as_ref().is_some_and(AnimV2::reads_glyph_vars)),
+        ("tint", l.tint.as_ref().is_some_and(AnimColor::reads_glyph_vars)),
+        ("color", l.color.as_ref().is_some_and(AnimColor::reads_glyph_vars)),
+        ("tracking", l.tracking.as_ref().is_some_and(AnimF::reads_glyph_vars)),
+        ("radius", l.radius.as_ref().is_some_and(AnimF::reads_glyph_vars)),
+        ("reveal.progress", l.reveal.as_ref().is_some_and(|r| r.progress.reads_glyph_vars())),
+    ];
+    for (f, reads) in glyph_vars {
+        if reads {
+            bail!("`{f}` reads `i` or `n`, which exist only in a text layer's `glyphs`");
+        }
+    }
+    Ok(())
+}
+
+fn parse_blend(name: Option<&str>) -> Result<Option<Blend>> {
+    Ok(match name {
+        None => None,
+        Some("normal") => Some(Blend::Normal),
+        Some("add") => Some(Blend::Add),
+        Some("multiply") => Some(Blend::Multiply),
+        Some("screen") => Some(Blend::Screen),
+        Some(b) => bail!("unknown blend `{b}`; use normal, add, multiply or screen"),
+    })
+}
+
+fn parse_clip(value: Option<&Value>) -> Result<Option<[AnimF; 4]>> {
+    Ok(match value {
+        None => None,
+        Some(Value::Array(a)) if a.len() == 4 => {
+            let c = [
+                AnimF::from_value(&a[0]).context("clip x")?,
+                AnimF::from_value(&a[1]).context("clip y")?,
+                AnimF::from_value(&a[2]).context("clip width")?,
+                AnimF::from_value(&a[3]).context("clip height")?,
+            ];
+            if c.iter().any(AnimF::reads_glyph_vars) {
+                bail!("`clip` reads `i` or `n`, which exist only in a text layer's `glyphs`");
+            }
+            Some(c)
+        }
+        Some(v) => bail!("clip must be [x, y, width, height] in the parent's coordinates, got {v}"),
+    })
+}
+
+fn parse_fit(name: Option<&str>) -> Result<Fit> {
+    Ok(match name.unwrap_or("fill") {
+        "fill" => Fit::Fill,
+        "contain" => Fit::Contain,
+        "cover" => Fit::Cover,
+        o => bail!("unknown fit `{o}`; use fill, contain or cover"),
+    })
+}
+
+fn parse_align(name: Option<&str>) -> Result<Align> {
+    Ok(match name.unwrap_or("center") {
+        "left" => Align::Left,
+        "center" => Align::Center,
+        "right" => Align::Right,
+        o => bail!("align must be left, center or right, got `{o}`"),
+    })
+}
+
+fn parse_text_box(name: Option<&str>) -> Result<bool> {
+    Ok(match name.unwrap_or("layout") {
+        "layout" => false,
+        "ink" => true,
+        o => bail!("box must be layout or ink, got `{o}`"),
+    })
+}
+
+fn shader_params(effect: Option<&str>, given: Option<BTreeMap<String, Value>>) -> Result<Vec<(String, ParamValue)>> {
+    let mut params = Vec::new();
+    let defaults = effect.map(crate::effects::defaults).unwrap_or_default();
+    let mut given = given.unwrap_or_default();
+    if let Some(e) = effect {
+        let names: Vec<&str> = defaults.iter().map(|(n, _)| *n).collect();
+        if let Some(bad) = given.keys().find(|k| !names.contains(&k.as_str())) {
+            bail!("`params.{bad}` isn't a param of the {e} effect; it takes {}", names.join(", "));
+        }
+    }
+    for (name, v) in defaults {
+        given.entry(name.to_string()).or_insert(v);
+    }
+    if given.len() > 16 {
+        bail!("a shader takes at most 16 params");
+    }
+    for (name, v) in given {
+        check_param_name(&name)?;
+        let pv = match &v {
+            Value::String(s) if s.starts_with('#') => {
+                ParamValue::V(parse_hex(s).with_context(|| format!("param {name}"))?.map(AnimF::Const).to_vec())
+            }
+            Value::Array(a) if (2..=4).contains(&a.len()) && !a.iter().all(|k| k.get("t").is_some()) => ParamValue::V(
+                a.iter().map(AnimF::from_value).collect::<Result<_>>().with_context(|| format!("param {name}"))?,
+            ),
+            _ => ParamValue::F(AnimF::from_value(&v).with_context(|| format!("param {name}"))?),
+        };
+        let reads = match &pv {
+            ParamValue::F(a) => a.reads_glyph_vars(),
+            ParamValue::V(c) => c.iter().any(AnimF::reads_glyph_vars),
+        };
+        if reads {
+            bail!("`params.{name}` reads `i` or `n`, which exist only in a text layer's `glyphs`");
+        }
+        params.push((name, pv));
+    }
+    Ok(params)
+}
+
+const RESERVED_SHADER_NAMES: &[&str] = &[
     "uv",
     "px",
     "res",
@@ -771,7 +824,7 @@ fn check_param_name(name: &str) -> Result<()> {
     if wgpu::naga::keywords::wgsl::RESERVED.contains(&name) {
         bail!("param name `{name}` is a reserved word in WGSL; pick another name");
     }
-    if SHADER_NAMES.contains(&name) {
+    if RESERVED_SHADER_NAMES.contains(&name) {
         bail!("param name `{name}` is already defined in shader code (see `yehi docs`); pick another name");
     }
     Ok(())

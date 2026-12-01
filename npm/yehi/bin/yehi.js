@@ -1,6 +1,4 @@
 #!/usr/bin/env node
-// Runs the yehi binary from the platform package npm installed alongside this one
-// (yehi-darwin-arm64, yehi-linux-x64, ...), passing arguments, output and exit status straight through.
 
 "use strict";
 

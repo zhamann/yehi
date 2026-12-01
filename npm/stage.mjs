@@ -1,9 +1,3 @@
-// Lays out the npm packages for a release from built binaries:
-//   node npm/stage.mjs --artifacts <dir> --out <dir> [--notices <file>] [--require-all]
-// <artifacts>/<platform>/yehi (yehi.exe on Windows) for each platform built. Writes <out>/yehi-<platform>/ for each,
-// and <out>/yehi/, the launcher package that depends on all of them. The version comes from Cargo.toml.
-// --notices is THIRD-PARTY-LICENSES.txt (scripts/third-party-licenses.sh), shipped with each binary; a release
-// (--require-all) needs it.
 
 import fs from "node:fs";
 import path from "node:path";
