@@ -1,0 +1,46 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+cd "$(dirname "$0")/.."
+
+missing=()
+if ! command -v cargo >/dev/null 2>&1; then
+  missing+=("cargo: install rustup from https://rustup.rs")
+elif ! cargo deny --version >/dev/null 2>&1; then
+  missing+=("cargo-deny: cargo install --locked cargo-deny")
+fi
+if ! command -v shellcheck >/dev/null 2>&1; then
+  missing+=("shellcheck: brew install shellcheck, or apt-get install shellcheck")
+fi
+if [[ ${#missing[@]} -gt 0 ]]; then
+  echo "verify: missing tools, install them and rerun:" >&2
+  printf '  %s\n' "${missing[@]}" >&2
+  exit 1
+fi
+
+summary=()
+
+run() {
+  local name=$1
+  shift
+  local start=$SECONDS
+  printf '\n==> %s\n' "$name"
+  if ! "$@"; then
+    summary+=("FAIL  $name")
+    printf '\n'
+    printf '%s\n' "${summary[@]}"
+    echo "verify: $name failed; later checks were not run" >&2
+    exit 1
+  fi
+  summary+=("ok    $name ($((SECONDS - start))s)")
+}
+
+run "format" cargo fmt --check
+run "clippy" cargo clippy --all-targets --locked -- -D warnings
+run "tests" cargo test --locked
+run "dependencies" cargo deny check
+run "shell scripts" shellcheck bin/* .githooks/* scripts/*.sh
+
+printf '\n'
+printf '%s\n' "${summary[@]}"
+echo "verify: all checks passed"
