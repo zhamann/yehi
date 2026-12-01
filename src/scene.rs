@@ -1,6 +1,3 @@
-//! Loading a composition's assets onto the GPU, and turning each frame into instances and ops.
-
-use crate::anim::AnimF;
 use crate::expr::Vars;
 use crate::gpu::{Gpu, Inst, Op, READS_BACKDROP, SHADER_UNIFORM_SIZE, WHITE};
 use crate::spec::{Audio, Blend, Comp, Fit, Kind, Layer, ParamValue};
@@ -33,15 +30,14 @@ impl Aff {
         let (s, c) = deg.to_radians().sin_cos();
         Aff { a: c, b: s, c: -s, d: c, tx: 0.0, ty: 0.0 }
     }
-    /// self ∘ o: apply o, then self.
-    fn then(self, o: Aff) -> Aff {
+    fn then(self, inner: Aff) -> Aff {
         Aff {
-            a: self.a * o.a + self.c * o.b,
-            b: self.b * o.a + self.d * o.b,
-            c: self.a * o.c + self.c * o.d,
-            d: self.b * o.c + self.d * o.d,
-            tx: self.a * o.tx + self.c * o.ty + self.tx,
-            ty: self.b * o.tx + self.d * o.ty + self.ty,
+            a: self.a * inner.a + self.c * inner.b,
+            b: self.b * inner.a + self.d * inner.b,
+            c: self.a * inner.c + self.c * inner.d,
+            d: self.b * inner.c + self.d * inner.d,
+            tx: self.a * inner.tx + self.c * inner.ty + self.tx,
+            ty: self.b * inner.tx + self.d * inner.ty + self.ty,
         }
     }
     fn det(&self) -> f64 {
@@ -102,16 +98,15 @@ pub struct Scene<'a> {
     uni_stride: usize,
 }
 
-/// An image's size and premultiplied mip levels.
 type Decoded = (u32, u32, Vec<Vec<u8>>);
 
 fn premultiply(mut px: Vec<u8>) -> Vec<u8> {
     for p in px.as_chunks_mut::<4>().0 {
-        let a = p[3] as u32;
+        let a = u32::from(p[3]);
         if a < 255 {
-            p[0] = ((p[0] as u32 * a + 127) / 255) as u8;
-            p[1] = ((p[1] as u32 * a + 127) / 255) as u8;
-            p[2] = ((p[2] as u32 * a + 127) / 255) as u8;
+            p[0] = ((u32::from(p[0]) * a + 127) / 255) as u8;
+            p[1] = ((u32::from(p[1]) * a + 127) / 255) as u8;
+            p[2] = ((u32::from(p[2]) * a + 127) / 255) as u8;
         }
     }
     px
@@ -131,7 +126,7 @@ fn mips(w: u32, h: u32, base: Vec<u8>) -> Vec<Vec<u8>> {
                 let x0 = (x as u32 * 2).min(w - 1);
                 let x1 = (x0 + 1).min(w - 1);
                 for c in 0..4 {
-                    let s = |xx: u32, yy: u32| src[((yy * w + xx) * 4) as usize + c] as u32;
+                    let s = |xx: u32, yy: u32| u32::from(src[((yy * w + xx) * 4) as usize + c]);
                     row[x * 4 + c] = ((s(x0, y0) + s(x1, y0) + s(x0, y1) + s(x1, y1) + 2) / 4) as u8;
                 }
             }
@@ -147,7 +142,6 @@ fn reads_backdrop(code: &str) -> bool {
     code.contains("backdrop(")
 }
 
-/// Whether a target's own layers (through non-isolated groups) include a shader that reads the backdrop.
 fn target_needs_backdrop(layers: &[Layer]) -> bool {
     layers.iter().any(|l| match &l.kind {
         Kind::Shader(s) => reads_backdrop(&s.code),
@@ -168,16 +162,21 @@ fn count_shaders(layers: &[Layer]) -> usize {
 }
 
 fn shader_source(s: &crate::spec::ShaderSpec) -> String {
-    let mut params = String::new();
-    for (k, (name, v)) in s.params.iter().enumerate() {
-        let sw = match v {
-            ParamValue::F(_) => ".x",
-            ParamValue::V(c) if c.len() == 2 => ".xy",
-            ParamValue::V(c) if c.len() == 3 => ".xyz",
-            ParamValue::V(_) => "",
-        };
-        params += &format!("    let {name} = u.p[{k}]{sw};\n");
-    }
+    let params = s
+        .params
+        .iter()
+        .enumerate()
+        .map(|(k, (name, v))| {
+            let swizzle = match v {
+                ParamValue::F(_) => ".x",
+                ParamValue::V(c) if c.len() == 2 => ".xy",
+                ParamValue::V(c) if c.len() == 3 => ".xyz",
+                ParamValue::V(_) => "",
+            };
+            format!("    let {name} = u.p[{k}]{swizzle};\n")
+        })
+        .collect::<Vec<_>>()
+        .concat();
     let code = if s.code.contains("return") {
         s.code.clone()
     } else {
@@ -191,7 +190,7 @@ fn shader_source(s: &crate::spec::ShaderSpec) -> String {
         .replace("//OUTPUT", output)
 }
 
-fn const_size(v: &Option<crate::anim::AnimV2>, default: [f64; 2], what: &str) -> Result<[f64; 2]> {
+fn const_size(v: Option<&crate::anim::AnimV2>, default: [f64; 2], what: &str) -> Result<[f64; 2]> {
     match v {
         None => Ok(default),
         Some(s) => s.constant().ok_or_else(|| anyhow!("{what}: `size` can't animate here")),
@@ -200,8 +199,6 @@ fn const_size(v: &Option<crate::anim::AnimV2>, default: [f64; 2], what: &str) ->
 
 impl<'a> Scene<'a> {
     pub fn load(comp: &'a Comp, mut gpu: Gpu) -> Result<Scene<'a>> {
-        // decode every image and mask in parallel
-        let mut paths: Vec<PathBuf> = Vec::new();
         fn collect(layers: &[Layer], out: &mut Vec<PathBuf>) {
             for l in layers {
                 if let Kind::Image { src, .. } = &l.kind {
@@ -215,6 +212,7 @@ impl<'a> Scene<'a> {
                 }
             }
         }
+        let mut paths: Vec<PathBuf> = Vec::new();
         collect(&comp.layers, &mut paths);
         paths.sort();
         paths.dedup();
@@ -264,7 +262,7 @@ impl<'a> Scene<'a> {
         let mut shaper = swash::shape::ShapeContext::new();
         let mut loader = Loader { images: &images, fonts: &mut fonts, shaper: &mut shaper };
         let whole = Window { offset: 0.0, from: 0.0, to: comp.duration };
-        scene.load_layers(&comp.layers, [comp.width as f64, comp.height as f64], main, whole, &mut loader)?;
+        scene.load_layers(&comp.layers, [f64::from(comp.width), f64::from(comp.height)], main, whole, &mut loader)?;
         let pages = std::mem::take(&mut scene.atlas.pages);
         for p in &pages {
             let t = scene.gpu.texture_r8(text::PAGE, text::PAGE, p);
@@ -296,7 +294,7 @@ impl<'a> Scene<'a> {
         let res = match &l.kind {
             Kind::Image { src, .. } => {
                 let (tex, w, h) = ld.images[src];
-                Res::Image { tex, w: w as f64, h: h as f64 }
+                Res::Image { tex, w: f64::from(w), h: f64::from(h) }
             }
             Kind::Video { src, trim, looped, volume, muted, .. } => {
                 let info = video::probe(src)?;
@@ -304,8 +302,8 @@ impl<'a> Scene<'a> {
                 let tex = self.gpu.texture_rgba8(w, h, &[vec![0; (w * h * 4) as usize]], "video");
                 let dec = Decoder::new(src.clone(), *trim, self.comp.fps, w, h, *looped, &info);
                 self.decoders.push(dec);
-                // the soundtrack plays while the layer and all its parents are visible
-                let trim = trim + (win.from - win.offset).max(0.0); // a parent's clip can start later than the layer
+                let parent_clip_delay = (win.from - win.offset).max(0.0);
+                let trim = trim + parent_clip_delay;
                 let mut play = win.to - win.from;
                 if !*looped {
                     play = play.min(info.duration - trim);
@@ -322,7 +320,7 @@ impl<'a> Scene<'a> {
                         looped: *looped,
                     });
                 }
-                Res::Video { tex, w: w as f64, h: h as f64, dec: self.decoders.len() - 1 }
+                Res::Video { tex, w: f64::from(w), h: f64::from(h), dec: self.decoders.len() - 1 }
             }
             Kind::Text(t) => {
                 let font = ld.fonts.load(&t.font)?;
@@ -345,7 +343,7 @@ impl<'a> Scene<'a> {
                             .as_ref()
                             .map_or(0.0, |a| a.eval(&Vars { t: l.duration, dur: l.duration, ..Default::default() }));
                         let (w, _) = layout.box_size((track * t.font_size) as f32);
-                        if w as f64 > mw { mw / w as f64 } else { 1.0 }
+                        if f64::from(w) > mw { mw / f64::from(w) } else { 1.0 }
                     }
                 };
                 Res::Text { layout, fit }
@@ -356,13 +354,13 @@ impl<'a> Scene<'a> {
                 Res::Shader { prog }
             }
             Kind::Group { layers, size, isolate } => {
-                let size = const_size(size, parent, "an isolated group")
+                let size = const_size(size.as_ref(), parent, "an isolated group")
                     .or_else(|e| if *isolate { Err(e) } else { Ok(parent) })?;
                 if *isolate {
                     let (w, h) = (size[0].round().max(1.0) as u32, size[1].round().max(1.0) as u32);
                     let t = self.gpu.target(w, h, target_needs_backdrop(layers))?;
                     self.load_layers(layers, size, t, win, ld)?;
-                    Res::Isolated { target: t, w: w as f64, h: h as f64 }
+                    Res::Isolated { target: t, w: f64::from(w), h: f64::from(h) }
                 } else {
                     self.load_layers(layers, size, target, win, ld)?;
                     Res::None
@@ -376,15 +374,15 @@ impl<'a> Scene<'a> {
 
     /// Everything the GPU needs to draw one frame. Video frames are uploaded here.
     pub fn frame(&mut self, frame: u32) -> Result<Frame> {
-        let time = frame as f64 / self.comp.fps;
+        let time = f64::from(frame) / self.comp.fps;
         let mut f = Frame { inst: Vec::with_capacity(256), uniforms: Vec::new(), ops: Vec::new() };
         let ctx = Ctx {
             aff: Aff::ID,
-            box_size: [self.comp.width as f64, self.comp.height as f64],
+            box_size: [f64::from(self.comp.width), f64::from(self.comp.height)],
             opacity: 1.0,
             blend: Blend::Normal,
             clip: None,
-            res: [self.comp.width as f64, self.comp.height as f64],
+            res: [f64::from(self.comp.width), f64::from(self.comp.height)],
         };
         let mut ops = Vec::new();
         let comp = self.comp;
@@ -411,212 +409,159 @@ impl<'a> Scene<'a> {
         Ok(())
     }
 
-    fn layer(&mut self, l: &Layer, t: f64, frame: u32, ctx: &Ctx, f: &mut Frame, ops: &mut Vec<Op>) -> Result<()> {
-        let v = Vars { t, time: frame as f64 / self.comp.fps, frame: frame as f64, dur: l.duration, i: 0.0, n: 0.0 };
-        let ev = |a: &Option<AnimF>, d: f64| a.as_ref().map_or(d, |a| a.eval(&v));
-        let opacity = ctx.opacity * ev(&l.opacity, 1.0).clamp(0.0, 1.0);
-        if opacity <= 0.0 && !matches!(l.kind, Kind::Shader(_)) {
+    fn upload_video_frame(&mut self, decoder: usize, tex: usize, t: f64) -> Result<()> {
+        let index = (t * self.comp.fps + 1e-6).floor() as i64;
+        if let Some(pixels) = self.decoders[decoder].frame(index)? {
+            self.gpu.write_rgba8(tex, &pixels);
+        }
+        Ok(())
+    }
+
+    fn text_glyphs(
+        &self,
+        layer: &Layer,
+        res: &Res,
+        text_track: f64,
+        size: [f64; 2],
+    ) -> (Option<Vec<text::GlyphQuad>>, [f64; 2], [f64; 2]) {
+        let (Kind::Text(ts), Res::Text { layout, .. }) = (&layer.kind, res) else {
+            return (None, [0.0, 0.0], size);
+        };
+        let (quads, _, _) = layout.quads(&self.atlas, text_track as f32);
+        if ts.ink_box && !quads.is_empty() {
+            let (origin, ink_size) = ink_bounds(&quads);
+            return (Some(quads), origin, ink_size);
+        }
+        (Some(quads), [0.0, 0.0], size)
+    }
+
+    fn push_text(
+        &self,
+        ts: &crate::spec::TextSpec,
+        run: GlyphRun,
+        quad: &Quad,
+        vars: &Vars,
+        out: &mut Frame,
+        ops: &mut Vec<Op>,
+    ) {
+        let GlyphRun { quads, visible, ink_origin } = run;
+        let (aff, opacity) = (quad.aff, quad.opacity);
+        let col = ts.color.eval(vars);
+        let n = f64::from(visible);
+        for g in quads {
+            let a = self.atlas.glyphs[g.atlas];
+            let page = self.pages[a.page as usize];
+            let (gx, gy) = (f64::from(g.x) - ink_origin[0], f64::from(g.y) - ink_origin[1]);
+            let (gw, gh) = (f64::from(g.w), f64::from(g.h));
+            let mut gaff = Aff::translate(gx, gy);
+            let mut gop = 1.0;
+            if let Some(gl) = &ts.glyphs {
+                let gv = Vars { i: f64::from(g.index), n, ..*vars };
+                let off = gl.offset.as_ref().map_or([0.0, 0.0], |o| o.eval(&gv));
+                let gs = gl.scale.as_ref().map_or([1.0, 1.0], |s| s.eval(&gv));
+                let gr = gl.rotation.as_ref().map_or(0.0, |r| r.eval(&gv));
+                gop = gl.opacity.as_ref().map_or(1.0, |o| o.eval(&gv)).clamp(0.0, 1.0);
+                let (cx, cy) = (gx + gw / 2.0, gy + gh / 2.0);
+                gaff = Aff::translate(cx + off[0], cy + off[1])
+                    .then(Aff::rotate(gr))
+                    .then(Aff::scale(gs[0], gs[1]))
+                    .then(Aff::translate(-gw / 2.0, -gh / 2.0));
+            }
+            if gop <= 0.0 {
+                continue;
+            }
+            let pw = text::PAGE as f32;
+            let uv = [a.x as f32 / pw, a.y as f32 / pw, (a.x + a.w) as f32 / pw, (a.y + a.h) as f32 / pw];
+            let o = (opacity * gop) as f32;
+            let color = [
+                col[0] as f32 * col[3] as f32 * o,
+                col[1] as f32 * col[3] as f32 * o,
+                col[2] as f32 * col[3] as f32 * o,
+                col[3] as f32 * o,
+            ];
+            quad.push(out, ops, aff.then(gaff), [gw, gh], [gx, gy, gw, gh], uv, color, 1, 0.0, 0.0, page);
+        }
+    }
+
+    fn layer(
+        &mut self,
+        layer: &Layer,
+        t: f64,
+        frame: u32,
+        ctx: &Ctx,
+        out: &mut Frame,
+        ops: &mut Vec<Op>,
+    ) -> Result<()> {
+        let vars = Vars {
+            t,
+            time: f64::from(frame) / self.comp.fps,
+            frame: f64::from(frame),
+            dur: layer.duration,
+            i: 0.0,
+            n: 0.0,
+        };
+        let opacity = ctx.opacity * layer.opacity.as_ref().map_or(1.0, |a| a.eval(&vars)).clamp(0.0, 1.0);
+        if opacity <= 0.0 && !matches!(layer.kind, Kind::Shader(_)) {
             return Ok(());
         }
-        let blend = l.blend.unwrap_or(ctx.blend);
-        let clip = match &l.clip {
-            Some(c) => ctx
-                .aff
-                .inverse()
-                .map(|inv| Clip { inv, rect: [c[0].eval(&v), c[1].eval(&v), c[2].eval(&v), c[3].eval(&v)] }),
-            None => ctx.clip,
-        };
+        let blend = layer.blend.unwrap_or(ctx.blend);
+        let clip = layer_clip(layer, ctx, &vars);
 
-        // the layer's box size, before its own scale
-        let res = self.res.get(&l.id).ok_or_else(|| anyhow!("{}: not loaded", l.path))?;
-        let mut extra_scale = 1.0;
-        let mut text_track = 0.0;
-        let size: [f64; 2] = match (&l.kind, res) {
-            (Kind::Image { size, .. }, Res::Image { w, h, .. })
-            | (Kind::Video { size, .. }, Res::Video { w, h, .. }) => size.as_ref().map_or([*w, *h], |s| s.eval(&v)),
-            (Kind::Text(ts), Res::Text { layout, fit }) => {
-                extra_scale = *fit;
-                text_track = ts.tracking.as_ref().map_or(0.0, |a| a.eval(&v)) * ts.font_size;
-                let (bw, bh) = layout.box_size(text_track as f32);
-                [bw as f64, bh as f64]
-            }
-            (Kind::Rect { size, .. }, _) | (Kind::Ellipse { size, .. }, _) => size.eval(&v),
-            (Kind::Shader(s), _) => s.size.as_ref().map_or(ctx.box_size, |s| s.eval(&v)),
-            (Kind::Group { .. }, Res::Isolated { w, h, .. }) => [*w, *h],
-            (Kind::Group { size, .. }, _) => size.as_ref().map_or(ctx.box_size, |s| s.eval(&v)),
-            _ => bail!("{}: resource mismatch", l.path),
-        };
+        let res = self.res.get(&layer.id).ok_or_else(|| anyhow!("{}: not loaded", layer.path))?;
+        let LayerBox { size, extra_scale, text_track } = layer_box(layer, res, &vars, ctx.box_size)?;
 
-        // text with an ink box is positioned by its glyphs' bounds
-        let mut glyph_quads = None;
-        let mut ink_origin = [0.0, 0.0];
-        let mut size = size;
-        if let (Kind::Text(ts), Res::Text { layout, .. }) = (&l.kind, res) {
-            let (q, _, _) = layout.quads(&self.atlas, text_track as f32);
-            if ts.ink_box && !q.is_empty() {
-                let x0 = q.iter().map(|g| g.x).fold(f32::MAX, f32::min);
-                let y0 = q.iter().map(|g| g.y).fold(f32::MAX, f32::min);
-                let x1 = q.iter().map(|g| g.x + g.w).fold(f32::MIN, f32::max);
-                let y1 = q.iter().map(|g| g.y + g.h).fold(f32::MIN, f32::max);
-                ink_origin = [x0 as f64, y0 as f64];
-                size = [(x1 - x0) as f64, (y1 - y0) as f64];
-            }
-            glyph_quads = Some(q);
-        }
+        let (glyph_quads, ink_origin, size) = self.text_glyphs(layer, res, text_track, size);
 
-        let anchor = l.anchor.as_ref().map_or([0.5, 0.5], |a| a.eval(&v));
-        let pos = l.position.as_ref().map_or([ctx.box_size[0] / 2.0, ctx.box_size[1] / 2.0], |p| p.eval(&v));
-        let sc = l.scale.as_ref().map_or([1.0, 1.0], |s| s.eval(&v));
-        let rot = ev(&l.rotation, 0.0);
-        let local = Aff::translate(pos[0], pos[1])
-            .then(Aff::rotate(rot))
-            .then(Aff::scale(sc[0] * extra_scale, sc[1] * extra_scale))
-            .then(Aff::translate(-anchor[0] * size[0], -anchor[1] * size[1]));
-        let aff = ctx.aff.then(local);
+        let aff = ctx.aff.then(local_transform(layer, &vars, ctx.box_size, size, extra_scale));
 
-        let reveal = l.reveal.as_ref().map(|r| {
-            let (s, c) = r.angle.to_radians().sin_cos();
-            let proj = [0.0, size[0] * c, size[1] * s, size[0] * c + size[1] * s];
-            let pmin = proj.iter().cloned().fold(f64::MAX, f64::min);
-            let pmax = proj.iter().cloned().fold(f64::MIN, f64::max);
-            let px = 1.0 / aff.det().abs().sqrt().max(1e-9);
-            let soft = r.softness.max(px);
-            let p = r.progress.eval(&v).clamp(0.0, 1.0);
-            [c as f32, s as f32, (pmin + p * (pmax - pmin + soft)) as f32, soft as f32]
-        });
-        let mask = l.mask.as_ref().map(|m| {
+        let reveal = layer.reveal.as_ref().map(|r| reveal_params(r, size, &aff, &vars));
+        let mask = layer.mask.as_ref().map(|m| {
             let rect = m.rect.unwrap_or([0.0, 0.0, size[0], size[1]]);
             (self.masks[&m.src], m.mode as u32 as f32, rect)
         });
-        let q = Quad { aff, opacity, blend, clip, reveal, mask };
+        let quad = Quad { aff, opacity, blend, clip, reveal, mask };
 
-        match (&l.kind, res) {
+        match (&layer.kind, res) {
             (Kind::Image { fit, tint, .. }, Res::Image { tex, w, h }) => {
-                let tint = tint.as_ref().map_or([1.0; 4], |c| c.eval(&v));
-                let tex = *tex;
-                let (iw, ih) = (*w, *h);
-                push_fitted(f, ops, &q, tex, *fit, size, iw, ih, tint);
+                let tint = tint.as_ref().map_or([1.0; 4], |c| c.eval(&vars));
+                push_fitted(out, ops, &quad, *tex, *fit, size, *w, *h, tint);
             }
             (Kind::Video { fit, tint, .. }, Res::Video { tex, w, h, dec }) => {
-                let tint = tint.as_ref().map_or([1.0; 4], |c| c.eval(&v));
-                let (tex, iw, ih, dec) = (*tex, *w, *h, *dec);
-                let idx = (t * self.comp.fps + 1e-6).floor() as i64;
-                if let Some(px) = self.decoders[dec].frame(idx)? {
-                    self.gpu.write_rgba8(tex, &px);
-                }
-                push_fitted(f, ops, &q, tex, *fit, size, iw, ih, tint);
+                let tint = tint.as_ref().map_or([1.0; 4], |c| c.eval(&vars));
+                let (decoder, tex, width, height) = (*dec, *tex, *w, *h);
+                self.upload_video_frame(decoder, tex, t)?;
+                push_fitted(out, ops, &quad, tex, *fit, size, width, height, tint);
             }
             (Kind::Text(ts), Res::Text { layout, .. }) => {
-                let col = ts.color.eval(&v);
-                let quads = glyph_quads.unwrap();
-                let n = layout.visible as f64;
-                for g in quads {
-                    let a = self.atlas.glyphs[g.atlas];
-                    let page = self.pages[a.page as usize];
-                    let (gx, gy) = (g.x as f64 - ink_origin[0], g.y as f64 - ink_origin[1]);
-                    let (gw, gh) = (g.w as f64, g.h as f64);
-                    let mut gaff = Aff::translate(gx, gy);
-                    let mut gop = 1.0;
-                    if let Some(gl) = &ts.glyphs {
-                        let gv = Vars { i: g.index as f64, n, ..v };
-                        let off = gl.offset.as_ref().map_or([0.0, 0.0], |o| o.eval(&gv));
-                        let gs = gl.scale.as_ref().map_or([1.0, 1.0], |s| s.eval(&gv));
-                        let gr = gl.rotation.as_ref().map_or(0.0, |r| r.eval(&gv));
-                        gop = gl.opacity.as_ref().map_or(1.0, |o| o.eval(&gv)).clamp(0.0, 1.0);
-                        let (cx, cy) = (gx + gw / 2.0, gy + gh / 2.0);
-                        gaff = Aff::translate(cx + off[0], cy + off[1])
-                            .then(Aff::rotate(gr))
-                            .then(Aff::scale(gs[0], gs[1]))
-                            .then(Aff::translate(-gw / 2.0, -gh / 2.0));
-                    }
-                    if gop <= 0.0 {
-                        continue;
-                    }
-                    let pw = text::PAGE as f32;
-                    let uv = [a.x as f32 / pw, a.y as f32 / pw, (a.x + a.w) as f32 / pw, (a.y + a.h) as f32 / pw];
-                    let o = (opacity * gop) as f32;
-                    let color = [
-                        col[0] as f32 * col[3] as f32 * o,
-                        col[1] as f32 * col[3] as f32 * o,
-                        col[2] as f32 * col[3] as f32 * o,
-                        col[3] as f32 * o,
-                    ];
-                    q.push(f, ops, aff.then(gaff), [gw, gh], [gx, gy, gw, gh], uv, color, 1, 0.0, 0.0, page);
-                }
+                let run = GlyphRun { quads: glyph_quads.unwrap(), visible: layout.visible, ink_origin };
+                self.push_text(ts, run, &quad, &vars, out, ops);
             }
-            (Kind::Rect { color, radius, .. }, _) => {
-                let c = premul(color.eval(&v), opacity);
-                let r = radius.as_ref().map_or(0.0, |r| r.eval(&v));
-                q.push(
-                    f,
+            (Kind::Rect { color, .. } | Kind::Ellipse { color, .. }, _) => {
+                let (shape, corner) = match &layer.kind {
+                    Kind::Rect { radius, .. } => (2, radius.as_ref().map_or(0.0, |r| r.eval(&vars))),
+                    _ => (3, 0.0),
+                };
+                let color = premul(color.eval(&vars), opacity);
+                let uv = [0.0, 0.0, 1.0, 1.0];
+                quad.push(
+                    out,
                     ops,
                     aff,
                     size,
                     [0.0, 0.0, size[0], size[1]],
-                    [0.0, 0.0, 1.0, 1.0],
-                    c,
-                    2,
-                    r,
-                    pad(&aff),
-                    WHITE,
-                );
-            }
-            (Kind::Ellipse { color, .. }, _) => {
-                let c = premul(color.eval(&v), opacity);
-                q.push(
-                    f,
-                    ops,
-                    aff,
-                    size,
-                    [0.0, 0.0, size[0], size[1]],
-                    [0.0, 0.0, 1.0, 1.0],
-                    c,
-                    3,
-                    0.0,
-                    pad(&aff),
+                    uv,
+                    color,
+                    shape,
+                    corner,
+                    antialias_padding(&aff),
                     WHITE,
                 );
             }
             (Kind::Shader(s), Res::Shader { prog }) => {
-                let off = f.uniforms.len();
-                f.uniforms.resize(off + self.uni_stride, 0);
-                let mut u = [0f32; (SHADER_UNIFORM_SIZE / 4) as usize];
-                u[..8].copy_from_slice(&[
-                    aff.a as f32,
-                    aff.b as f32,
-                    aff.c as f32,
-                    aff.d as f32,
-                    aff.tx as f32,
-                    aff.ty as f32,
-                    size[0] as f32,
-                    size[1] as f32,
-                ]);
-                u[8..20].copy_from_slice(&[
-                    ctx.res[0] as f32,
-                    ctx.res[1] as f32,
-                    size[0] as f32,
-                    size[1] as f32,
-                    v.time as f32,
-                    t as f32,
-                    frame as f32,
-                    l.duration as f32,
-                    opacity as f32,
-                    0.0,
-                    0.0,
-                    0.0,
-                ]);
-                for (k, (_, p)) in s.params.iter().enumerate() {
-                    let base = 20 + k * 4;
-                    match p {
-                        ParamValue::F(a) => u[base] = a.eval(&v) as f32,
-                        ParamValue::V(c) => {
-                            for (j, a) in c.iter().enumerate() {
-                                u[base + j] = a.eval(&v) as f32;
-                            }
-                        }
-                    }
-                }
-                f.uniforms[off..off + SHADER_UNIFORM_SIZE as usize].copy_from_slice(bytemuck::cast_slice(&u));
+                let off = out.uniforms.len();
+                out.uniforms.resize(off + self.uni_stride, 0);
+                let u = shader_uniforms(&quad, size, ctx.res, &vars, &s.params);
+                out.uniforms[off..off + SHADER_UNIFORM_SIZE as usize].copy_from_slice(bytemuck::cast_slice(&u));
                 let flag = if reads_backdrop(&s.code) { READS_BACKDROP } else { 0 };
                 ops.push(Op::Shader { prog: *prog, blend, uoff: off as u32 | flag });
             }
@@ -625,24 +570,34 @@ impl<'a> Scene<'a> {
                 let inner_ctx =
                     Ctx { aff: Aff::ID, box_size: [w, h], opacity: 1.0, blend: Blend::Normal, clip: None, res: [w, h] };
                 let mut inner = Vec::new();
-                self.layers(layers, t, frame, &inner_ctx, f, &mut inner)?;
+                self.layers(layers, t, frame, &inner_ctx, out, &mut inner)?;
                 ops.push(Op::Isolate { target, ops: inner });
                 let tex = self.gpu.targets[target].tex;
                 let o = opacity as f32;
-                q.push(f, ops, aff, [w, h], [0.0, 0.0, w, h], [0.0, 0.0, 1.0, 1.0], [o; 4], 0, 0.0, pad(&aff), tex);
+                quad.push(
+                    out,
+                    ops,
+                    aff,
+                    [w, h],
+                    [0.0, 0.0, w, h],
+                    [0.0, 0.0, 1.0, 1.0],
+                    [o; 4],
+                    0,
+                    0.0,
+                    antialias_padding(&aff),
+                    tex,
+                );
             }
             (Kind::Group { layers, .. }, _) => {
                 let inner = Ctx { aff, box_size: size, opacity, blend, clip, res: ctx.res };
-                self.layers(layers, t, frame, &inner, f, ops)?;
+                self.layers(layers, t, frame, &inner, out, ops)?;
             }
-            _ => bail!("{}: resource mismatch", l.path),
+            _ => bail!("{}: resource mismatch", layer.path),
         }
         Ok(())
     }
 }
 
-/// Where a layer sits on the composition's timeline while loading: its children's time origin, and the span in
-/// which it and all its parents are visible, in composition seconds.
 #[derive(Clone, Copy)]
 struct Window {
     offset: f64,
@@ -651,7 +606,6 @@ struct Window {
 }
 
 impl Window {
-    /// The window of a child layer `l` of this one.
     fn child(self, l: &Layer) -> Window {
         let start = self.offset + l.start;
         Window { offset: start, from: self.from.max(start), to: self.to.min(start + l.duration) }
@@ -669,8 +623,7 @@ fn premul(c: [f64; 4], o: f64) -> [f32; 4] {
     [(c[0] * a) as f32, (c[1] * a) as f32, (c[2] * a) as f32, a as f32]
 }
 
-/// About one output pixel, in the layer's own units, for anti-aliased edges.
-fn pad(aff: &Aff) -> f64 {
+fn antialias_padding(aff: &Aff) -> f64 {
     1.0 / aff.det().abs().sqrt().max(1e-9)
 }
 
@@ -684,7 +637,6 @@ struct Quad {
 }
 
 impl Quad {
-    /// Push one quad occupying (0,0)-(size) under `aff`; `lbox` is that quad in layer-local coordinates.
     #[allow(clippy::too_many_arguments)]
     fn push(
         &self,
@@ -743,11 +695,132 @@ impl Quad {
     }
 }
 
+fn local_transform(layer: &Layer, vars: &Vars, parent: [f64; 2], size: [f64; 2], extra_scale: f64) -> Aff {
+    let anchor = layer.anchor.as_ref().map_or([0.5, 0.5], |a| a.eval(vars));
+    let pos = layer.position.as_ref().map_or([parent[0] / 2.0, parent[1] / 2.0], |p| p.eval(vars));
+    let sc = layer.scale.as_ref().map_or([1.0, 1.0], |s| s.eval(vars));
+    let rot = layer.rotation.as_ref().map_or(0.0, |r| r.eval(vars));
+    Aff::translate(pos[0], pos[1])
+        .then(Aff::rotate(rot))
+        .then(Aff::scale(sc[0] * extra_scale, sc[1] * extra_scale))
+        .then(Aff::translate(-anchor[0] * size[0], -anchor[1] * size[1]))
+}
+
+fn layer_clip(layer: &Layer, ctx: &Ctx, vars: &Vars) -> Option<Clip> {
+    match &layer.clip {
+        Some(c) => ctx
+            .aff
+            .inverse()
+            .map(|inv| Clip { inv, rect: [c[0].eval(vars), c[1].eval(vars), c[2].eval(vars), c[3].eval(vars)] }),
+        None => ctx.clip,
+    }
+}
+
+struct LayerBox {
+    size: [f64; 2],
+    extra_scale: f64,
+    text_track: f64,
+}
+
+fn layer_box(layer: &Layer, res: &Res, vars: &Vars, parent: [f64; 2]) -> Result<LayerBox> {
+    let mut extra_scale = 1.0;
+    let mut text_track = 0.0;
+    let size: [f64; 2] = match (&layer.kind, res) {
+        (Kind::Image { size, .. }, Res::Image { w, h, .. }) | (Kind::Video { size, .. }, Res::Video { w, h, .. }) => {
+            size.as_ref().map_or([*w, *h], |s| s.eval(vars))
+        }
+        (Kind::Text(ts), Res::Text { layout, fit }) => {
+            extra_scale = *fit;
+            text_track = ts.tracking.as_ref().map_or(0.0, |a| a.eval(vars)) * ts.font_size;
+            let (bw, bh) = layout.box_size(text_track as f32);
+            [f64::from(bw), f64::from(bh)]
+        }
+        (Kind::Rect { size, .. } | Kind::Ellipse { size, .. }, _) => size.eval(vars),
+        (Kind::Shader(s), _) => s.size.as_ref().map_or(parent, |s| s.eval(vars)),
+        (Kind::Group { .. }, Res::Isolated { w, h, .. }) => [*w, *h],
+        (Kind::Group { size, .. }, _) => size.as_ref().map_or(parent, |s| s.eval(vars)),
+        _ => bail!("{}: resource mismatch", layer.path),
+    };
+    Ok(LayerBox { size, extra_scale, text_track })
+}
+
+fn ink_bounds(quads: &[text::GlyphQuad]) -> ([f64; 2], [f64; 2]) {
+    let x0 = quads.iter().map(|g| g.x).fold(f32::MAX, f32::min);
+    let y0 = quads.iter().map(|g| g.y).fold(f32::MAX, f32::min);
+    let x1 = quads.iter().map(|g| g.x + g.w).fold(f32::MIN, f32::max);
+    let y1 = quads.iter().map(|g| g.y + g.h).fold(f32::MIN, f32::max);
+    ([f64::from(x0), f64::from(y0)], [f64::from(x1 - x0), f64::from(y1 - y0)])
+}
+
+fn reveal_params(reveal: &crate::spec::Reveal, size: [f64; 2], aff: &Aff, vars: &Vars) -> [f32; 4] {
+    let (sin, cos) = reveal.angle.to_radians().sin_cos();
+    let proj = [0.0, size[0] * cos, size[1] * sin, size[0] * cos + size[1] * sin];
+    let pmin = proj.iter().copied().fold(f64::MAX, f64::min);
+    let pmax = proj.iter().copied().fold(f64::MIN, f64::max);
+    let pixel = 1.0 / aff.det().abs().sqrt().max(1e-9);
+    let soft = reveal.softness.max(pixel);
+    let progress = reveal.progress.eval(vars).clamp(0.0, 1.0);
+    [cos as f32, sin as f32, (pmin + progress * (pmax - pmin + soft)) as f32, soft as f32]
+}
+
+struct GlyphRun {
+    quads: Vec<text::GlyphQuad>,
+    visible: u32,
+    ink_origin: [f64; 2],
+}
+
+fn shader_uniforms(
+    quad: &Quad,
+    size: [f64; 2],
+    res: [f64; 2],
+    vars: &Vars,
+    params: &[(String, ParamValue)],
+) -> [f32; (SHADER_UNIFORM_SIZE / 4) as usize] {
+    let aff = quad.aff;
+    let mut u = [0f32; (SHADER_UNIFORM_SIZE / 4) as usize];
+    u[..8].copy_from_slice(&[
+        aff.a as f32,
+        aff.b as f32,
+        aff.c as f32,
+        aff.d as f32,
+        aff.tx as f32,
+        aff.ty as f32,
+        size[0] as f32,
+        size[1] as f32,
+    ]);
+    u[8..20].copy_from_slice(&[
+        res[0] as f32,
+        res[1] as f32,
+        size[0] as f32,
+        size[1] as f32,
+        vars.time as f32,
+        vars.t as f32,
+        vars.frame as f32,
+        vars.dur as f32,
+        quad.opacity as f32,
+        0.0,
+        0.0,
+        0.0,
+    ]);
+    for (k, (_, p)) in params.iter().enumerate() {
+        let base = 20 + k * 4;
+        match p {
+            ParamValue::F(a) => u[base] = a.eval(vars) as f32,
+            ParamValue::V(c) => {
+                for (j, a) in c.iter().enumerate() {
+                    u[base + j] = a.eval(vars) as f32;
+                }
+            }
+        }
+    }
+    u
+}
+
 #[allow(clippy::too_many_arguments)]
 fn push_fitted(
-    f: &mut Frame,
+    frame: &mut Frame,
     ops: &mut Vec<Op>,
-    q: &Quad,
+    quad: &Quad,
     tex: usize,
     fit: Fit,
     size: [f64; 2],
@@ -755,23 +828,23 @@ fn push_fitted(
     ih: f64,
     tint: [f64; 4],
 ) {
-    let color = premul(tint, q.opacity);
+    let color = premul(tint, quad.opacity);
     let (qx, qy, qw, qh, uv) = match fit {
         Fit::Fill => (0.0, 0.0, size[0], size[1], [0.0, 0.0, 1.0, 1.0]),
         Fit::Contain => {
-            let s = (size[0] / iw).min(size[1] / ih);
-            let (w, h) = (iw * s, ih * s);
-            ((size[0] - w) / 2.0, (size[1] - h) / 2.0, w, h, [0.0, 0.0, 1.0, 1.0])
+            let scale = (size[0] / iw).min(size[1] / ih);
+            let (width, height) = (iw * scale, ih * scale);
+            ((size[0] - width) / 2.0, (size[1] - height) / 2.0, width, height, [0.0, 0.0, 1.0, 1.0])
         }
         Fit::Cover => {
-            let s = (size[0] / iw).max(size[1] / ih);
-            let (uw, uh) = (size[0] / (iw * s), size[1] / (ih * s));
+            let scale = (size[0] / iw).max(size[1] / ih);
+            let (uw, uh) = (size[0] / (iw * scale), size[1] / (ih * scale));
             let (u0, v0) = ((1.0 - uw) / 2.0, (1.0 - uh) / 2.0);
             (0.0, 0.0, size[0], size[1], [u0 as f32, v0 as f32, (u0 + uw) as f32, (v0 + uh) as f32])
         }
     };
-    let aff = q.aff.then(Aff::translate(qx, qy));
-    q.push(f, ops, aff, [qw, qh], [qx, qy, qw, qh], uv, color, 0, 0.0, pad(&aff), tex);
+    let aff = quad.aff.then(Aff::translate(qx, qy));
+    quad.push(frame, ops, aff, [qw, qh], [qx, qy, qw, qh], uv, color, 0, 0.0, antialias_padding(&aff), tex);
 }
 
 #[cfg(test)]

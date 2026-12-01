@@ -1,6 +1,3 @@
-//! Built-in shader effects: plain WGSL bodies run through the same path as custom `code`.
-//! Each returns a premultiplied color.
-
 use serde_json::{Value, json};
 
 pub const NAMES: &[&str] = &["vignette", "grain", "linear_gradient", "radial_gradient"];
@@ -12,7 +9,6 @@ pub fn code(name: &str) -> Option<&'static str> {
              let k = smoothstep(inner, outer, d) * amount * color.a;
              return vec4f(color.rgb * k, k);"
         }
-        // Signed noise with zero alpha adds to what's below (the compositor works in float).
         "grain" => {
             "let p = floor(px / max(size_px, 1.0));
              let n = (hash(p + vec2f(frame * 13.1, frame * 7.7)) - 0.5) * 2.0;

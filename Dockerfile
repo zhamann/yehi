@@ -1,5 +1,3 @@
-# A yehi image for Linux machines and cloud jobs. Without a GPU passed through it renders on the CPU
-# through Mesa's software Vulkan driver (lavapipe); with an NVIDIA GPU (--gpus all) it uses the GPU and NVENC.
 FROM rust:1-trixie AS build
 WORKDIR /src
 COPY Cargo.toml Cargo.lock about.toml about.hbs ./

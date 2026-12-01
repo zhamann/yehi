@@ -1,6 +1,3 @@
-// The compositor: every image, glyph, rect, ellipse and isolated group is one instanced quad.
-// Colors are premultiplied, in the composition's (sRGB-encoded) space, accumulated in a float target.
-
 struct Globals { res: vec2f, _pad: vec2f }
 @group(0) @binding(0) var<uniform> g: Globals;
 @group(0) @binding(1) var samp: sampler;
@@ -8,16 +5,16 @@ struct Globals { res: vec2f, _pad: vec2f }
 @group(2) @binding(0) var mask_tex: texture_2d<f32>;
 
 struct Inst {
-    @location(0) m: vec4f,       // linear part, local -> px: px = (m.x*x + m.z*y, m.y*x + m.w*y) + t
-    @location(1) t_size: vec4f,  // translation (px) and quad size (local units)
-    @location(2) uv: vec4f,      // texture window
-    @location(3) color: vec4f,   // premultiplied multiplier
-    @location(4) clip_m: vec4f,  // px -> clip-local, linear part
-    @location(5) clip_t: vec4f,  // px -> clip-local translation, clip size (z < 0: no clip)
-    @location(6) lbox: vec4f,    // quad's box in layer-local coordinates, for reveal and mask
-    @location(7) reveal: vec4f,  // direction, front, softness (w < 0: no reveal)
-    @location(8) mask_r: vec4f,  // mask rect in layer-local coordinates
-    @location(9) params: vec4f,  // kind, corner radius, mask mode, anti-alias pad
+    @location(0) local_to_px_linear: vec4f,
+    @location(1) px_translate_and_size: vec4f,
+    @location(2) texture_window: vec4f,
+    @location(3) premultiplied_color: vec4f,
+    @location(4) px_to_clip_linear: vec4f,
+    @location(5) clip_translate_and_size: vec4f,
+    @location(6) layer_box: vec4f,
+    @location(7) reveal_direction_front_softness: vec4f,
+    @location(8) mask_rect_in_layer: vec4f,
+    @location(9) kind_radius_mask_mode_pad: vec4f,
 }
 
 struct VOut {
@@ -38,22 +35,22 @@ struct VOut {
 fn vs(@builtin(vertex_index) vi: u32, inst: Inst) -> VOut {
     var corners = array<vec2f, 6>(vec2f(0.0, 0.0), vec2f(1.0, 0.0), vec2f(0.0, 1.0), vec2f(0.0, 1.0), vec2f(1.0, 0.0), vec2f(1.0, 1.0));
     let c = corners[vi];
-    let size = inst.t_size.zw;
-    let pad = inst.params.w;
+    let size = inst.px_translate_and_size.zw;
+    let pad = inst.kind_radius_mask_mode_pad.w;
     let q = -vec2f(pad) + c * (size + 2.0 * pad);
-    let px = vec2f(inst.m.x * q.x + inst.m.z * q.y, inst.m.y * q.x + inst.m.w * q.y) + inst.t_size.xy;
+    let px = vec2f(inst.local_to_px_linear.x * q.x + inst.local_to_px_linear.z * q.y, inst.local_to_px_linear.y * q.x + inst.local_to_px_linear.w * q.y) + inst.px_translate_and_size.xy;
     var o: VOut;
     o.pos = vec4f(px.x / g.res.x * 2.0 - 1.0, 1.0 - px.y / g.res.y * 2.0, 0.0, 1.0);
     o.q = q;
     o.size = size;
-    o.uv = inst.uv;
-    o.color = inst.color;
-    o.clip_m = inst.clip_m;
-    o.clip_t = inst.clip_t;
-    o.lbox = inst.lbox;
-    o.reveal = inst.reveal;
-    o.mask_r = inst.mask_r;
-    o.params = inst.params;
+    o.uv = inst.texture_window;
+    o.color = inst.premultiplied_color;
+    o.clip_m = inst.px_to_clip_linear;
+    o.clip_t = inst.clip_translate_and_size;
+    o.lbox = inst.layer_box;
+    o.reveal = inst.reveal_direction_front_softness;
+    o.mask_r = inst.mask_rect_in_layer;
+    o.params = inst.kind_radius_mask_mode_pad;
     return o;
 }
 
@@ -68,7 +65,6 @@ fn fs(in: VOut) -> @location(0) vec4f {
     let muv = (lp - in.mask_r.xy) / in.mask_r.zw;
     let px = in.pos.xy;
     let cl = vec2f(in.clip_m.x * px.x + in.clip_m.z * px.y, in.clip_m.y * px.x + in.clip_m.w * px.y) + in.clip_t.xy;
-    // derivatives in uniform control flow
     let duvx = dpdx(uv);
     let duvy = dpdy(uv);
     let dmx = dpdx(muv);

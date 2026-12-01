@@ -4,11 +4,8 @@ on:
   pull_request:
   push:
     branches: [main]
-  # The release workflow runs these checks before publishing.
   workflow_call:
 
-# A newer push to a pull request cancels its older run. Every other run (main,
-# and calls from the release workflow) gets a group of its own, so it always finishes.
 concurrency:
   group: ci-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
   cancel-in-progress: true
@@ -21,34 +18,31 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      # The Ubuntu mirror sometimes throttles package downloads to about 100 kB/s, which has stretched this
-      # 20-second install to 18 minutes. The downloaded packages are kept between runs, so apt only fetches
-      # the ones that changed; the key follows the runner image, so the kept set is refreshed with it.
+        with:
+          persist-credentials: false
       - id: image
         run: echo "version=$ImageOS-$ImageVersion" >> "$GITHUB_OUTPUT"
-      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      - name: Keep apt downloads between runs, since the Ubuntu mirror can throttle them
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: /tmp/apt-archives
           key: apt-${{ steps.image.outputs.version }}
           restore-keys: apt-
-      - run: |
+      - name: Install ffmpeg and Mesa's software Vulkan driver
+        run: |
           mkdir -p /tmp/apt-archives
           sudo apt-get update
           sudo apt-get install -y -o Dir::Cache::Archives=/tmp/apt-archives/ ffmpeg mesa-vulkan-drivers libvulkan1
-          # drop superseded packages and apt's own lock and download folder, leaving only what the cache should keep
           sudo apt-get autoclean -o Dir::Cache::Archives=/tmp/apt-archives/
           sudo rm -rf /tmp/apt-archives/lock /tmp/apt-archives/partial
-      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
-        with:
-          toolchain: stable
-          components: clippy, rustfmt
+      - run: rustup toolchain install
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - run: cargo fmt --check
       - run: cargo clippy --all-targets --locked -- -D warnings
-      # renders on the CPU through Mesa's software Vulkan driver
-      - run: cargo test --locked
-      # fails when a dependency's license isn't one about.toml accepts
-      - run: scripts/third-party-licenses.sh notices/THIRD-PARTY-LICENSES.txt
+      - name: Test, rendering on the CPU
+        run: cargo test --locked
+      - name: Every dependency's license is one about.toml accepts
+        run: scripts/third-party-licenses.sh notices/THIRD-PARTY-LICENSES.txt
       - name: npm packages stage and pack
         run: |
           mkdir -p artifacts/linux-x64 && cp target/debug/yehi artifacts/linux-x64/
@@ -57,40 +51,50 @@ jobs:
           npm install --no-save ./dist/yehi-linux-x64 ./dist/yehi
           npx yehi check examples/hello.json
 
-  macos:
-    runs-on: macos-latest
+  dependencies:
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
-          toolchain: stable
-          targets: x86_64-apple-darwin
+          persist-credentials: false
+      - name: Advisories, licenses, banned crates and sources
+        uses: EmbarkStudios/cargo-deny-action@81891abc19297b21343b15ef67dc61e4aea74fda # v2.1.4
+
+  macos:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install && rustup target add x86_64-apple-darwin
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - run: cargo build --release --locked
       - run: cargo test --bins --locked
-      # the Intel Mac binary is cross-compiled on Apple silicon at release
-      - run: cargo build --locked --target x86_64-apple-darwin
+      - name: Cross-compile the Intel Mac build, as releases do
+        run: cargo build --locked --target x86_64-apple-darwin
 
-  # no GPU or ffmpeg on the runner, so the unit tests and a build
   windows:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
-          toolchain: stable
+          persist-credentials: false
+      - run: rustup toolchain install
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - run: cargo build --locked
-      - run: cargo test --bins --locked
+      - name: Unit tests (no GPU or ffmpeg on the runner)
+        run: cargo test --bins --locked
       - run: ./target/debug/yehi.exe docs > $null
 
-  # the oldest Rust that builds yehi, Cargo.toml's rust-version
   msrv:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
           toolchain: "1.90"
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-      - run: cargo check --locked --all-targets
+      - name: Check on the oldest supported Rust, Cargo.toml's rust-version
+        run: cargo +1.90 check --locked --all-targets

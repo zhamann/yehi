@@ -1,8 +1,4 @@
 #!/bin/sh
-# Writes the licenses of the crates compiled into yehi's binaries to a file (releases ship it as
-# THIRD-PARTY-LICENSES.txt), using a checksum-verified cargo-about. Fails when a dependency's license isn't one
-# about.toml accepts. Needs cargo and curl.
-#   scripts/third-party-licenses.sh <out file>
 set -eu
 out=${1:?usage: scripts/third-party-licenses.sh <out file>}
 mkdir -p "$(dirname "$out")"

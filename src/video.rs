@@ -1,7 +1,3 @@
-//! Video layers: frames decoded by an ffmpeg process per clip and read ahead on a thread. Frame k of the layer
-//! shows the source frame on screen at source time trim + k / fps, worked out from the source's own frame
-//! timestamps, so a frame is the same whether decoding started at it, before it, or anywhere else.
-
 use anyhow::{Context, Result, anyhow, bail};
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -9,15 +5,15 @@ use std::process::{Child, Command, Stdio};
 use std::sync::OnceLock;
 use std::sync::mpsc::{Receiver, sync_channel};
 
+const READ_AHEAD_SECONDS: f64 = 2.0;
+
 pub struct Info {
     pub width: u32,
     pub height: u32,
     pub duration: f64,
     pub has_audio: bool,
     pub has_alpha: bool,
-    /// The file's start time, which ffmpeg's -ss counts from.
     start: f64,
-    /// Presentation times of the first video stream's frames, in order, in the file's own seconds.
     times: Vec<f64>,
 }
 
@@ -54,7 +50,6 @@ pub fn probe(src: &Path) -> Result<Info> {
     let duration = num(&j["format"]["duration"]).unwrap_or(0.0);
     let start = num(&j["format"]["start_time"]).unwrap_or(0.0);
 
-    // every frame's time, from the packets (no decoding); packets flagged D are dropped by the decoder
     let csv = ffprobe(src, &["-select_streams", "v:0", "-show_entries", "packet=pts_time,flags"], "csv=p=0")?;
     let mut times = Vec::new();
     let mut complete = true;
@@ -69,7 +64,6 @@ pub fn probe(src: &Path) -> Result<Info> {
         }
     }
     if !complete || times.is_empty() {
-        // no timestamps in the packets: assume a constant frame rate
         let rate = v["avg_frame_rate"]
             .as_str()
             .and_then(|r| r.split_once('/'))
@@ -98,8 +92,6 @@ pub fn probe(src: &Path) -> Result<Info> {
     })
 }
 
-/// The option that makes ffmpeg pass every decoded frame through as it is, without duplicating or dropping
-/// any to fit a frame rate: `-fps_mode` since ffmpeg 5.1, `-vsync` before.
 fn passthrough() -> &'static str {
     static FLAG: OnceLock<&str> = OnceLock::new();
     FLAG.get_or_init(|| {
@@ -121,16 +113,13 @@ pub struct Decoder {
     w: u32,
     h: u32,
     looped: bool,
-    /// Layer frames before the clip ends; a looped clip repeats every this many.
     frames: i64,
     alpha: bool,
     start: f64,
     times: Vec<f64>,
     child: Option<Child>,
     rx: Option<Receiver<Vec<u8>>>,
-    /// The source frame the pipe delivers next.
     next: usize,
-    /// The source frame in the layer's texture.
     current: Option<usize>,
     last: Option<Vec<u8>>,
 }
@@ -157,18 +146,15 @@ impl Decoder {
         }
     }
 
-    /// The source frame on screen at layer frame `idx`: the last one that starts at or before its time.
     fn source_frame(&self, idx: i64) -> usize {
         let k = if self.looped { idx.rem_euclid(self.frames) } else { idx.clamp(0, self.frames - 1) };
         let at = self.start + self.trim + k as f64 / self.fps + 1e-6;
         self.times.partition_point(|&t| t <= at).saturating_sub(1)
     }
 
-    /// Start decoding at source frame `j`. ffmpeg keeps the frames from the seek time on, so seeking to between
-    /// frame j - 1 and frame j makes frame j the first out.
     fn start(&mut self, j: usize) -> Result<()> {
         self.stop();
-        let seek = if j == 0 { 0.0 } else { (self.times[j - 1] + self.times[j]) / 2.0 - self.start };
+        let seek = if j == 0 { 0.0 } else { f64::midpoint(self.times[j - 1], self.times[j]) - self.start };
         let mut vf = format!("scale={}:{}:flags=bicubic", self.w, self.h);
         if self.alpha {
             vf += ",premultiply=inplace=1";
@@ -215,8 +201,7 @@ impl Decoder {
         if self.current == Some(want) {
             return Ok(None);
         }
-        // read forward up to two seconds; seek for anything further or earlier
-        let near = self.next <= want && self.times[want] - self.times[self.next] <= 2.0;
+        let near = self.next <= want && self.times[want] - self.times[self.next] <= READ_AHEAD_SECONDS;
         if self.rx.is_none() || !near {
             self.start(want)?;
         }
@@ -226,7 +211,7 @@ impl Decoder {
                     self.last = Some(buf);
                     self.next += 1;
                 }
-                Err(_) => break, // the clip ended early: hold its last frame
+                Err(_) => break,
             }
         }
         self.current = Some(want);

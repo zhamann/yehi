@@ -12,7 +12,9 @@ A CLI that renders video from a JSON spec as fast as the machine allows: GPU com
 - `docs/spec.md`: the spec reference, compiled into the binary as `yehi docs`.
 - `skills/yehi/SKILL.md`: the agent skill.
 - `npm/`: the npm distribution. `@zhamann/yehi` is a Node launcher that runs the binary from a `yehi-<platform>` package (npm installs only the one matching the machine); `stage.mjs` lays the packages out from built binaries, and `.github/workflows/release.yml` builds and publishes them on a version tag (see CONTRIBUTING.md).
-- `about.toml`, `about.hbs`, `scripts/third-party-licenses.sh`: the dependency license notices shipped with every binary. CI fails when a new dependency's license isn't one `about.toml` accepts.
+- `about.toml`, `about.hbs`, `scripts/third-party-licenses.sh`: the dependency license notices shipped with every binary. CI fails when a new dependency's license isn't one `about.toml` accepts. `scripts/third-party-licenses.sh <out file>` writes the notices with a checksum-verified cargo-about, and needs cargo and curl.
+- `npm/stage.mjs --artifacts <dir> --out <dir> [--notices <file>] [--require-all]` lays out `yehi-<platform>/` from `<artifacts>/<platform>/yehi` and the `yehi/` launcher that depends on them; the version comes from `Cargo.toml`.
+- `Cargo.toml`'s `dist` profile builds the published binaries: fat LTO makes them 6 MB instead of 8 for twice the build time, and no faster, since the GPU and the encoder set the pace.
 
 ## Rules
 
@@ -26,3 +28,12 @@ A CLI that renders video from a JSON spec as fast as the machine allows: GPU com
 
 - `cargo test`: unit tests and end-to-end tests on `examples/hello.json` (need a GPU or Mesa's software Vulkan, and ffmpeg).
 - `cargo clippy --all-targets -- -D warnings` and `cargo fmt --check`: the checks CI runs, along with a Windows build, an Intel Mac build, and `cargo check` on the oldest supported Rust (`rust-version` in Cargo.toml).
+- `cargo deny check`: advisories, licenses (the same list as `about.toml`), banned crates and sources, configured in `deny.toml`.
+- `rust-toolchain.toml` pins the compiler for development, CI and releases; Dependabot bumps it. `git config core.hooksPath .githooks` turns on hooks that check formatting on commit and run clippy and the tests on push.
+
+## Code
+
+- Clippy runs with `pedantic` (in `Cargo.toml`'s `[lints]`) and `-D warnings`. The three cast lints are allowed crate-wide: a renderer converts between floats and pixel integers on purpose, and `TryFrom` can't express a float-to-integer conversion. For anything else, fix the code; when a lint is wrong for one item, use `#[expect(lint, reason = "...")]` on that item.
+- No `unsafe` (`unsafe_code = "forbid"`).
+- No comments, apart from `///` on public items (and the clap fields whose docs are `--help`) and a single-line `// WARNING:` for a hazard someone will step on again. Make the code explain itself with names, types and small functions; reasons go in the pull request.
+- Tests use the real thing: real renders, real ffmpeg. `deny.toml` bans mocking crates, and `clippy.toml` bans `std::thread::sleep`.

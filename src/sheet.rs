@@ -1,12 +1,8 @@
-//! Contact sheets: frames in a grid, each labeled with its time in a tiny built-in pixel font so the
-//! sheet needs no installed fonts.
-
 use image::{RgbaImage, imageops};
 
 const GAP: u32 = 8;
 const BG: [u8; 4] = [24, 24, 27, 255];
 
-/// 3x5 glyphs for the label characters, one row per u8 (3 low bits, left to right).
 fn glyph(c: char) -> [u8; 5] {
     match c {
         '0' => [7, 5, 5, 5, 7],
@@ -26,21 +22,20 @@ fn glyph(c: char) -> [u8; 5] {
 }
 
 fn label(img: &mut RgbaImage, x: u32, y: u32, text: &str, scale: u32) {
-    let w = text.len() as u32 * 4 * scale + scale;
-    let h = 7 * scale;
-    for yy in y..(y + h).min(img.height()) {
-        for xx in x..(x + w).min(img.width()) {
+    let width = text.len() as u32 * 4 * scale + scale;
+    let height = 7 * scale;
+    for yy in y..(y + height).min(img.height()) {
+        for xx in x..(x + width).min(img.width()) {
             img.put_pixel(xx, yy, image::Rgba([0, 0, 0, 200]));
         }
     }
-    for (i, c) in text.chars().enumerate() {
-        let g = glyph(c);
-        for (row, bits) in g.iter().enumerate() {
+    for (position, character) in text.chars().enumerate() {
+        for (row, bits) in glyph(character).iter().enumerate() {
             for col in 0..3 {
                 if bits >> (2 - col) & 1 == 1 {
                     for dy in 0..scale {
                         for dx in 0..scale {
-                            let px = x + scale + (i as u32 * 4 + col) * scale + dx;
+                            let px = x + scale + (position as u32 * 4 + col) * scale + dx;
                             let py = y + scale + row as u32 * scale + dy;
                             if px < img.width() && py < img.height() {
                                 img.put_pixel(px, py, image::Rgba([255, 255, 255, 255]));
@@ -55,9 +50,8 @@ fn label(img: &mut RgbaImage, x: u32, y: u32, text: &str, scale: u32) {
 
 pub fn compose(frames: &[(f64, RgbaImage)], width: u32) -> RgbaImage {
     let (fw, fh) = frames[0].1.dimensions();
-    let th = (fh as f64 * width as f64 / fw as f64).round() as u32;
+    let th = (f64::from(fh) * f64::from(width) / f64::from(fw)).round() as u32;
     let n = frames.len() as u32;
-    // aim for a roughly square sheet
     let mut cols = 1;
     while cols < n && (cols * (width + GAP)) < n.div_ceil(cols) * (th + GAP) {
         cols += 1;
@@ -68,7 +62,7 @@ pub fn compose(frames: &[(f64, RgbaImage)], width: u32) -> RgbaImage {
     for (k, (t, img)) in frames.iter().enumerate() {
         let thumb = imageops::resize(img, width, th, imageops::FilterType::Triangle);
         let (x, y) = (GAP + (k as u32 % cols) * (width + GAP), GAP + (k as u32 / cols) * (th + GAP));
-        imageops::overlay(&mut out, &thumb, x as i64, y as i64);
+        imageops::overlay(&mut out, &thumb, i64::from(x), i64::from(y));
         label(&mut out, x, y, &format!("{t:.2}s"), scale);
     }
     out

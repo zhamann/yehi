@@ -1,7 +1,3 @@
-//! A tiny math expression language for animating properties, compiled once and evaluated per frame.
-//!
-//! `13 * exp(-t * 9) * sin(t * 38 + 1.7)`, `clamp((t - i * 0.05) / 0.3, 0, 1)`, `t < 1 ? outExpo(t) : 1`
-
 use anyhow::{Result, anyhow, bail};
 
 /// Variables an expression can read. Unknown names are rejected at parse time.
@@ -106,7 +102,10 @@ pub fn is_ease_name(name: &str) -> bool {
 }
 
 fn is_ease(f: Func) -> bool {
-    use Func::*;
+    use Func::{
+        InBack, InCubic, InExpo, InOutBack, InOutCubic, InOutExpo, InOutQuad, InOutQuart, InOutSine, InQuad, InQuart,
+        InSine, Linear, OutBack, OutBounce, OutCubic, OutElastic, OutExpo, OutQuad, OutQuart, OutSine,
+    };
     matches!(
         f,
         Linear
@@ -134,7 +133,6 @@ fn is_ease(f: Func) -> bool {
 }
 
 fn hash(x: f64) -> f64 {
-    // A stable 0..1 hash of a number, the same on every platform.
     let mut h = (x * 1000.0).round() as i64 as u64 ^ 0x9E37_79B9_7F4A_7C15;
     h ^= h >> 33;
     h = h.wrapping_mul(0xff51_afd7_ed55_8ccd);
@@ -148,14 +146,13 @@ fn ihash(a: i64, b: i64) -> f64 {
     hash(a as f64 * 7919.0 + b as f64 * 104_729.0)
 }
 
-/// Smooth value noise in -1..1.
 fn noise1(x: f64) -> f64 {
-    let i = x.floor();
-    let f = x - i;
-    let u = f * f * (3.0 - 2.0 * f);
-    let a = ihash(i as i64, 0);
-    let b = ihash(i as i64 + 1, 0);
-    (a + (b - a) * u) * 2.0 - 1.0
+    let cell = x.floor();
+    let offset = x - cell;
+    let blend = offset * offset * (3.0 - 2.0 * offset);
+    let left = ihash(cell as i64, 0);
+    let right = ihash(cell as i64 + 1, 0);
+    (left + (right - left) * blend) * 2.0 - 1.0
 }
 
 fn noise2(x: f64, y: f64) -> f64 {
@@ -163,96 +160,126 @@ fn noise2(x: f64, y: f64) -> f64 {
     let (fx, fy) = (x - ix, y - iy);
     let (ux, uy) = (fx * fx * (3.0 - 2.0 * fx), fy * fy * (3.0 - 2.0 * fy));
     let (ix, iy) = (ix as i64, iy as i64);
-    let a = ihash(ix, iy);
-    let b = ihash(ix + 1, iy);
-    let c = ihash(ix, iy + 1);
-    let d = ihash(ix + 1, iy + 1);
-    let top = a + (b - a) * ux;
-    let bot = c + (d - c) * ux;
+    let top_left = ihash(ix, iy);
+    let top_right = ihash(ix + 1, iy);
+    let bottom_left = ihash(ix, iy + 1);
+    let bottom_right = ihash(ix + 1, iy + 1);
+    let top = top_left + (top_right - top_left) * ux;
+    let bot = bottom_left + (bottom_right - bottom_left) * ux;
     (top + (bot - top) * uy) * 2.0 - 1.0
 }
 
-fn call(f: Func, a: &[f64]) -> f64 {
-    use Func::*;
-    use std::f64::consts::PI;
-    let c = |x: f64| x.clamp(0.0, 1.0);
-    match f {
-        Sin => a[0].sin(),
-        Cos => a[0].cos(),
-        Tan => a[0].tan(),
-        Asin => a[0].asin(),
-        Acos => a[0].acos(),
-        Atan => a[0].atan(),
-        Atan2 => a[0].atan2(a[1]),
-        Sqrt => a[0].sqrt(),
-        Exp => a[0].exp(),
-        Log => a[0].ln(),
-        Pow => a[0].powf(a[1]),
-        Abs => a[0].abs(),
-        Min => a[0].min(a[1]),
-        Max => a[0].max(a[1]),
-        Clamp => a[0].clamp(a[1].min(a[2]), a[2].max(a[1])),
-        Floor => a[0].floor(),
-        Ceil => a[0].ceil(),
-        Round => a[0].round(),
-        Fract => a[0] - a[0].floor(),
+fn call(func: Func, args: &[f64]) -> f64 {
+    use Func::{
+        Abs, Acos, Asin, Atan, Atan2, Ceil, Clamp, Cos, Exp, Floor, Fract, InBack, InCubic, InExpo, InOutBack,
+        InOutCubic, InOutExpo, InOutQuad, InOutQuart, InOutSine, InQuad, InQuart, InSine, Lerp, Linear, Log, Max, Min,
+        Mix, Noise, Noise2, OutBack, OutBounce, OutCubic, OutElastic, OutExpo, OutQuad, OutQuart, OutSine, Pow, Rand,
+        Remap, Round, Sign, Sin, Smoothstep, Sqrt, Step, Tan,
+    };
+    let clamp01 = |x: f64| x.clamp(0.0, 1.0);
+    match func {
+        Sin => args[0].sin(),
+        Cos => args[0].cos(),
+        Tan => args[0].tan(),
+        Asin => args[0].asin(),
+        Acos => args[0].acos(),
+        Atan => args[0].atan(),
+        Atan2 => args[0].atan2(args[1]),
+        Sqrt => args[0].sqrt(),
+        Exp => args[0].exp(),
+        Log => args[0].ln(),
+        Pow => args[0].powf(args[1]),
+        Abs => args[0].abs(),
+        Min => args[0].min(args[1]),
+        Max => args[0].max(args[1]),
+        Clamp => args[0].clamp(args[1].min(args[2]), args[2].max(args[1])),
+        Floor => args[0].floor(),
+        Ceil => args[0].ceil(),
+        Round => args[0].round(),
+        Fract => args[0] - args[0].floor(),
         Sign => {
-            if a[0] > 0.0 {
+            if args[0] > 0.0 {
                 1.0
-            } else if a[0] < 0.0 {
+            } else if args[0] < 0.0 {
                 -1.0
             } else {
                 0.0
             }
         }
-        Mix | Lerp => a[0] + (a[1] - a[0]) * a[2],
+        Mix | Lerp => args[0] + (args[1] - args[0]) * args[2],
         Step => {
-            if a[1] >= a[0] {
+            if args[1] >= args[0] {
                 1.0
             } else {
                 0.0
             }
         }
         Smoothstep => {
-            let x = c((a[2] - a[0]) / (a[1] - a[0]));
+            let x = clamp01((args[2] - args[0]) / (args[1] - args[0]));
             x * x * (3.0 - 2.0 * x)
         }
-        Remap => a[3] + (a[4] - a[3]) * c((a[0] - a[1]) / (a[2] - a[1])),
-        Rand => hash(a[0]),
-        Noise => noise1(a[0]),
-        Noise2 => noise2(a[0], a[1]),
-        Linear => c(a[0]),
-        InSine => 1.0 - (c(a[0]) * PI / 2.0).cos(),
-        OutSine => (c(a[0]) * PI / 2.0).sin(),
-        InOutSine => -((PI * c(a[0])).cos() - 1.0) / 2.0,
-        InQuad => c(a[0]).powi(2),
-        OutQuad => 1.0 - (1.0 - c(a[0])).powi(2),
+        Remap => args[3] + (args[4] - args[3]) * clamp01((args[0] - args[1]) / (args[2] - args[1])),
+        Rand => hash(args[0]),
+        Noise => noise1(args[0]),
+        Noise2 => noise2(args[0], args[1]),
+        Linear | InSine | OutSine | InOutSine | InQuad | OutQuad | InOutQuad | InCubic | OutCubic | InOutCubic
+        | InQuart | OutQuart | InOutQuart | InExpo | OutExpo | InOutExpo | InBack | OutBack | InOutBack
+        | OutElastic | OutBounce => apply_easing(func, clamp01(args[0])),
+    }
+}
+
+fn apply_easing(func: Func, x: f64) -> f64 {
+    use Func::{
+        InBack, InCubic, InExpo, InOutBack, InOutCubic, InOutExpo, InOutQuad, InOutQuart, InOutSine, InQuad, InQuart,
+        InSine, OutBack, OutBounce, OutCubic, OutElastic, OutExpo, OutQuad, OutQuart, OutSine,
+    };
+    use std::f64::consts::PI;
+    match func {
+        InSine => 1.0 - (x * PI / 2.0).cos(),
+        OutSine => (x * PI / 2.0).sin(),
+        InOutSine => -((PI * x).cos() - 1.0) / 2.0,
+        InQuad => x.powi(2),
+        OutQuad => 1.0 - (1.0 - x).powi(2),
         InOutQuad => {
-            let x = c(a[0]);
-            if x < 0.5 { 2.0 * x * x } else { 1.0 - (-2.0 * x + 2.0).powi(2) / 2.0 }
+            if x < 0.5 {
+                2.0 * x * x
+            } else {
+                1.0 - (-2.0 * x + 2.0).powi(2) / 2.0
+            }
         }
-        InCubic => c(a[0]).powi(3),
-        OutCubic => 1.0 - (1.0 - c(a[0])).powi(3),
+        InCubic => x.powi(3),
+        OutCubic => 1.0 - (1.0 - x).powi(3),
         InOutCubic => {
-            let x = c(a[0]);
-            if x < 0.5 { 4.0 * x * x * x } else { 1.0 - (-2.0 * x + 2.0).powi(3) / 2.0 }
+            if x < 0.5 {
+                4.0 * x * x * x
+            } else {
+                1.0 - (-2.0 * x + 2.0).powi(3) / 2.0
+            }
         }
-        InQuart => c(a[0]).powi(4),
-        OutQuart => 1.0 - (1.0 - c(a[0])).powi(4),
+        InQuart => x.powi(4),
+        OutQuart => 1.0 - (1.0 - x).powi(4),
         InOutQuart => {
-            let x = c(a[0]);
-            if x < 0.5 { 8.0 * x.powi(4) } else { 1.0 - (-2.0 * x + 2.0).powi(4) / 2.0 }
+            if x < 0.5 {
+                8.0 * x.powi(4)
+            } else {
+                1.0 - (-2.0 * x + 2.0).powi(4) / 2.0
+            }
         }
         InExpo => {
-            let x = c(a[0]);
-            if x <= 0.0 { 0.0 } else { 2f64.powf(10.0 * x - 10.0) }
+            if x <= 0.0 {
+                0.0
+            } else {
+                2f64.powf(10.0 * x - 10.0)
+            }
         }
         OutExpo => {
-            let x = c(a[0]);
-            if x >= 1.0 { 1.0 } else { 1.0 - 2f64.powf(-10.0 * x) }
+            if x >= 1.0 {
+                1.0
+            } else {
+                1.0 - 2f64.powf(-10.0 * x)
+            }
         }
         InOutExpo => {
-            let x = c(a[0]);
             if x <= 0.0 {
                 0.0
             } else if x >= 1.0 {
@@ -263,25 +290,20 @@ fn call(f: Func, a: &[f64]) -> f64 {
                 (2.0 - 2f64.powf(-20.0 * x + 10.0)) / 2.0
             }
         }
-        InBack => {
-            let x = c(a[0]);
-            2.70158 * x.powi(3) - 1.70158 * x * x
-        }
+        InBack => 2.70158 * x.powi(3) - 1.70158 * x * x,
         OutBack => {
-            let x = c(a[0]) - 1.0;
+            let x = x - 1.0;
             1.0 + 2.70158 * x.powi(3) + 1.70158 * x * x
         }
         InOutBack => {
-            let x = c(a[0]);
-            let k = 1.70158 * 1.525;
+            let overshoot = 1.70158 * 1.525;
             if x < 0.5 {
-                (2.0 * x).powi(2) * ((k + 1.0) * 2.0 * x - k) / 2.0
+                (2.0 * x).powi(2) * ((overshoot + 1.0) * 2.0 * x - overshoot) / 2.0
             } else {
-                ((2.0 * x - 2.0).powi(2) * ((k + 1.0) * (x * 2.0 - 2.0) + k) + 2.0) / 2.0
+                f64::midpoint((2.0 * x - 2.0).powi(2) * ((overshoot + 1.0) * (x * 2.0 - 2.0) + overshoot), 2.0)
             }
         }
         OutElastic => {
-            let x = c(a[0]);
             if x <= 0.0 || x >= 1.0 {
                 x
             } else {
@@ -289,21 +311,22 @@ fn call(f: Func, a: &[f64]) -> f64 {
             }
         }
         OutBounce => {
-            let mut x = c(a[0]);
-            let (n, d) = (7.5625, 2.75);
-            if x < 1.0 / d {
-                n * x * x
-            } else if x < 2.0 / d {
-                x -= 1.5 / d;
-                n * x * x + 0.75
-            } else if x < 2.5 / d {
-                x -= 2.25 / d;
-                n * x * x + 0.9375
+            let mut x = x;
+            let (scale, width) = (7.5625, 2.75);
+            if x < 1.0 / width {
+                scale * x * x
+            } else if x < 2.0 / width {
+                x -= 1.5 / width;
+                scale * x * x + 0.75
+            } else if x < 2.5 / width {
+                x -= 2.25 / width;
+                scale * x * x + 0.9375
             } else {
-                x -= 2.625 / d;
-                n * x * x + 0.984375
+                x -= 2.625 / width;
+                scale * x * x + 0.984_375
             }
         }
+        _ => x,
     }
 }
 
@@ -344,55 +367,62 @@ fn reads(n: &Node, which: &dyn Fn(Var) -> bool) -> bool {
     }
 }
 
-fn eval(n: &Node, v: &Vars) -> f64 {
-    let b = |x: bool| if x { 1.0 } else { 0.0 };
-    match n {
+fn truth(value: bool) -> f64 {
+    if value { 1.0 } else { 0.0 }
+}
+
+#[expect(clippy::float_cmp, reason = "the expression language's == and != compare exactly, like WGSL's")]
+fn binary(op: Op, x: f64, y: f64) -> f64 {
+    match op {
+        Op::Add => x + y,
+        Op::Sub => x - y,
+        Op::Mul => x * y,
+        Op::Div => x / y,
+        Op::Mod => x.rem_euclid(y),
+        Op::Pow => x.powf(y),
+        Op::Lt => truth(x < y),
+        Op::Le => truth(x <= y),
+        Op::Gt => truth(x > y),
+        Op::Ge => truth(x >= y),
+        Op::Eq => truth(x == y),
+        Op::Ne => truth(x != y),
+        Op::And | Op::Or => unreachable!(),
+    }
+}
+
+fn eval(node: &Node, vars: &Vars) -> f64 {
+    match node {
         Node::Num(x) => *x,
         Node::Var(var) => match var {
-            Var::T => v.t,
-            Var::Time => v.time,
-            Var::Frame => v.frame,
-            Var::Dur => v.dur,
-            Var::I => v.i,
-            Var::N => v.n,
+            Var::T => vars.t,
+            Var::Time => vars.time,
+            Var::Frame => vars.frame,
+            Var::Dur => vars.dur,
+            Var::I => vars.i,
+            Var::N => vars.n,
         },
-        Node::Neg(a) => -eval(a, v),
-        Node::Not(a) => b(eval(a, v) == 0.0),
-        Node::Bin(op, l, r) => {
-            let x = eval(l, v);
+        Node::Neg(operand) => -eval(operand, vars),
+        Node::Not(operand) => truth(eval(operand, vars) == 0.0),
+        Node::Bin(op, left, right) => {
+            let x = eval(left, vars);
             match op {
-                Op::And => return b(x != 0.0 && eval(r, v) != 0.0),
-                Op::Or => return b(x != 0.0 || eval(r, v) != 0.0),
+                Op::And => return truth(x != 0.0 && eval(right, vars) != 0.0),
+                Op::Or => return truth(x != 0.0 || eval(right, vars) != 0.0),
                 _ => {}
             }
-            let y = eval(r, v);
-            match op {
-                Op::Add => x + y,
-                Op::Sub => x - y,
-                Op::Mul => x * y,
-                Op::Div => x / y,
-                Op::Mod => x.rem_euclid(y),
-                Op::Pow => x.powf(y),
-                Op::Lt => b(x < y),
-                Op::Le => b(x <= y),
-                Op::Gt => b(x > y),
-                Op::Ge => b(x >= y),
-                Op::Eq => b(x == y),
-                Op::Ne => b(x != y),
-                Op::And | Op::Or => unreachable!(),
-            }
+            binary(*op, x, eval(right, vars))
         }
-        Node::Cond(c, a, e) => {
-            if eval(c, v) != 0.0 {
-                eval(a, v)
+        Node::Cond(condition, then, otherwise) => {
+            if eval(condition, vars) == 0.0 {
+                eval(otherwise, vars)
             } else {
-                eval(e, v)
+                eval(then, vars)
             }
         }
         Node::Call(f, args) => {
             let mut a = [0.0; 5];
             for (k, arg) in args.iter().enumerate() {
-                a[k] = eval(arg, v);
+                a[k] = eval(arg, vars);
             }
             call(*f, &a[..args.len()])
         }
@@ -492,10 +522,7 @@ impl Parser {
         if self.eat(s) {
             Ok(())
         } else {
-            bail!(
-                "expected `{s}`, found {}",
-                self.peek().map(|t| format!("`{}`", t.text())).unwrap_or("the end".into())
-            )
+            bail!("expected `{s}`, found {}", self.peek().map_or("the end".into(), |t| format!("`{}`", t.text())))
         }
     }
     fn ternary(&mut self) -> Result<Node> {
@@ -539,7 +566,6 @@ impl Parser {
     }
     fn unary(&mut self) -> Result<Node> {
         if self.eat("-") {
-            // binds looser than ^ so -2^2 == -4
             return Ok(Node::Neg(Box::new(self.binary(7)?)));
         }
         if self.eat("+") {

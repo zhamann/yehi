@@ -1,5 +1,3 @@
-//! Animatable values: a constant, an expression string, or a list of keyframes.
-
 use crate::expr::{self, Expr, Vars};
 use anyhow::{Result, anyhow, bail};
 use serde::{Deserialize, Deserializer};
@@ -22,7 +20,6 @@ impl Ease {
     }
 }
 
-/// CSS-style cubic-bezier(x1, y1, x2, y2).
 fn cubic_bezier([x1, y1, x2, y2]: [f64; 4], x: f64) -> f64 {
     let x = x.clamp(0.0, 1.0);
     let bez = |a: f64, b: f64, s: f64| {
@@ -41,7 +38,7 @@ fn cubic_bezier([x1, y1, x2, y2]: [f64; 4], x: f64) -> f64 {
         } else {
             hi = s;
         }
-        s = (lo + hi) / 2.0;
+        s = f64::midpoint(lo, hi);
     }
     bez(y1, y2, s)
 }
@@ -80,19 +77,19 @@ impl AnimF {
     }
 }
 
-fn eval_keys(k: &[Key], t: f64) -> f64 {
-    if t <= k[0].t {
-        return k[0].v;
+fn eval_keys(keys: &[Key], t: f64) -> f64 {
+    if t <= keys[0].t {
+        return keys[0].v;
     }
-    for w in k.windows(2) {
-        let (a, b) = (&w[0], &w[1]);
-        if t < b.t {
-            let span = b.t - a.t;
-            let x = if span > 0.0 { (t - a.t) / span } else { 1.0 };
-            return a.v + (b.v - a.v) * b.ease.apply(x);
+    for pair in keys.windows(2) {
+        let (from, to) = (&pair[0], &pair[1]);
+        if t < to.t {
+            let span = to.t - from.t;
+            let progress = if span > 0.0 { (t - from.t) / span } else { 1.0 };
+            return from.v + (to.v - from.v) * to.ease.apply(progress);
         }
     }
-    k[k.len() - 1].v
+    keys[keys.len() - 1].v
 }
 
 fn parse_ease(v: Option<&Value>) -> Result<Ease> {
@@ -116,7 +113,6 @@ fn is_keyframes(v: &Value) -> bool {
     matches!(v, Value::Array(a) if !a.is_empty() && a.iter().all(|k| k.get("t").is_some()))
 }
 
-/// Parse keyframes whose values are split into `width` components by `split`.
 fn parse_keys(v: &Value, width: usize, split: &dyn Fn(&Value) -> Result<Vec<f64>>) -> Result<Vec<Vec<Key>>> {
     let arr = v.as_array().unwrap();
     let mut out = vec![Vec::new(); width];
@@ -192,19 +188,19 @@ impl AnimV2 {
 }
 
 impl<'de> Deserialize<'de> for AnimV2 {
-    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        let v = Value::deserialize(d)?;
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let v = Value::deserialize(deserializer)?;
         let parse = || -> Result<AnimV2> {
             if is_keyframes(&v) {
-                let mut k = parse_keys(&v, 2, &|x| match x {
+                let mut keys = parse_keys(&v, 2, &|x| match x {
                     Value::Array(a) if a.len() == 2 && a.iter().all(Value::is_number) => {
                         Ok(a.iter().map(|n| n.as_f64().unwrap()).collect())
                     }
                     Value::Number(n) => Ok(vec![n.as_f64().unwrap(); 2]),
                     _ => bail!("`v` must be [x, y], got {x}"),
                 })?;
-                let y = k.pop().unwrap();
-                let x = k.pop().unwrap();
+                let y = keys.pop().unwrap();
+                let x = keys.pop().unwrap();
                 return Ok(AnimV2([AnimF::Keys(x), AnimF::Keys(y)]));
             }
             match &v {
@@ -232,7 +228,7 @@ pub fn parse_hex(s: &str) -> Result<[f64; 4]> {
         .map(|c| c.to_digit(16).map(|d| d as u8))
         .collect::<Option<_>>()
         .ok_or_else(|| anyhow!("color `{s}` has a non-hex digit"))?;
-    let px = |a: u8, b: u8| (a * 16 + b) as f64 / 255.0;
+    let px = |a: u8, b: u8| f64::from(a * 16 + b) / 255.0;
     Ok(match digits.len() {
         3 => [px(digits[0], digits[0]), px(digits[1], digits[1]), px(digits[2], digits[2]), 1.0],
         4 => [px(digits[0], digits[0]), px(digits[1], digits[1]), px(digits[2], digits[2]), px(digits[3], digits[3])],
