@@ -4,19 +4,16 @@ Thanks for helping. yehi is a renderer and stays one: a JSON spec goes in, a vid
 
 ## Build and test
 
-You need [rustup](https://rustup.rs), which installs the compiler `rust-toolchain.toml` pins, and [ffmpeg](https://ffmpeg.org). The end-to-end tests render on the GPU, or on the CPU through a software Vulkan driver on Linux (`apt install mesa-vulkan-drivers`).
+You need [rustup](https://rustup.rs), which installs the compiler `rust-toolchain.toml` pins, [ffmpeg](https://ffmpeg.org), [cargo-deny](https://github.com/EmbarkStudios/cargo-deny) (`cargo install --locked cargo-deny`) and [shellcheck](https://www.shellcheck.net). The end-to-end tests render on the GPU, or on the CPU through a software Vulkan driver on Linux (`apt install mesa-vulkan-drivers`).
 
 ```bash
-cargo test                              # unit tests, and end-to-end tests on examples/hello.json
-cargo clippy --all-targets -- -D warnings
-cargo fmt --check
-cargo deny check                        # advisories, licenses, banned crates
+bin/verify                              # every local check CI runs: fmt, clippy, tests, cargo deny, shellcheck
 cargo build --release && ./target/release/yehi video examples/hello.json -o x.mp4 --benchmark
 ```
 
 `--benchmark` renders without encoding, to time rendering alone.
 
-Run `git config core.hooksPath .githooks` once to check formatting on commit and run clippy and the tests on push.
+`bin/verify` stops at the first failing check and ends with a summary. Run `git config core.hooksPath .githooks` once to check formatting on commit and run `bin/verify` on push.
 
 ## Rules
 

@@ -26,10 +26,9 @@ A CLI that renders video from a JSON spec as fast as the machine allows: GPU com
 
 ## Commands
 
-- `cargo test`: unit tests and end-to-end tests on `examples/hello.json` (need a GPU or Mesa's software Vulkan, and ffmpeg).
-- `cargo clippy --all-targets -- -D warnings` and `cargo fmt --check`: the checks CI runs, along with a Windows build, an Intel Mac build, and `cargo check` on the oldest supported Rust (`rust-version` in Cargo.toml).
-- `cargo deny check`: advisories, licenses (the same list as `about.toml`), banned crates and sources, configured in `deny.toml`.
-- `rust-toolchain.toml` pins the compiler for development, CI and releases; Dependabot bumps it. `git config core.hooksPath .githooks` turns on hooks that check formatting on commit and run clippy and the tests on push.
+- `bin/verify`: every local check CI runs, in order, stopping at the first failure: `cargo fmt --check`, `cargo clippy --all-targets --locked -- -D warnings`, `cargo test --locked`, `cargo deny check` (advisories, licenses matching `about.toml`, banned crates and sources, configured in `deny.toml`) and shellcheck on the shell scripts. Run it whole and unfiltered, and read all its output; it ends with a summary. It needs cargo-deny and shellcheck, and says how to install whichever is missing.
+- The tests are unit tests and end-to-end tests on `examples/hello.json`, which need a GPU or Mesa's software Vulkan, and ffmpeg. CI also runs a Windows build, an Intel Mac build, and `cargo check` on the oldest supported Rust (`rust-version` in Cargo.toml).
+- `rust-toolchain.toml` pins the compiler for development, CI and releases; Dependabot bumps it. `git config core.hooksPath .githooks` turns on hooks that check formatting on commit and run `bin/verify` on push.
 
 ## Code
 
