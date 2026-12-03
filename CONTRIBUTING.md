@@ -17,13 +17,7 @@ cargo build --release && ./target/release/yehi video examples/hello.json -o x.mp
 
 ## Rules
 
-[AGENTS.md](AGENTS.md) has the layout and the rules every change follows. In short:
-
-- **Speed is the feature.** Measure before and after any change on the hot path, and say what you measured in the pull request.
-- **Every frame is a pure function of time.** Any frame renders the same alone, in any order, on any machine.
-- **Errors are for agents.** Name the field path and say what's allowed.
-- **The docs are the interface.** A change to the spec format updates [docs/spec.md](docs/spec.md) in the same change, and `yehi check` catches what the docs forbid.
-- **Portable.** Nothing tied to one OS or GPU.
+[AGENTS.md](AGENTS.md) has the layout and the rules every change follows. Speed is the feature: measure before and after any change on the hot path, and say what you measured in the pull request.
 
 ## Releasing
 
