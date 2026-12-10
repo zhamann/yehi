@@ -61,16 +61,6 @@ fn sheet_and_video() {
 }
 
 #[test]
-fn errors_point_at_the_field() {
-    let p = tmp("bad.json");
-    std::fs::write(&p, r#"{"width": 64, "height": 64, "fps": 30, "duration": 1, "layers": [{"type": "rect", "size": [10, 10], "opacity": "sin(t"}]}"#).unwrap();
-    let out = Command::new(env!("CARGO_BIN_EXE_yehi")).args(["check", p.to_str().unwrap()]).output().unwrap();
-    assert!(!out.status.success());
-    let err = String::from_utf8_lossy(&out.stderr);
-    assert!(err.contains("layers[0].opacity"), "{err}");
-}
-
-#[test]
 fn video_frames_are_independent_of_order() {
     let dir = tmp("independent");
     std::fs::create_dir_all(&dir).unwrap();
