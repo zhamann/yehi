@@ -365,7 +365,7 @@ fn still(scene: &mut Scene, f: u32) -> Result<image::RgbaImage> {
     rb.map_async(wgpu::MapMode::Read, .., move |r| {
         let _ = tx.send(r);
     });
-    scene.gpu.device.poll(wgpu::PollType::Wait { submission_index: Some(idx), timeout: None })?;
+    scene.gpu.device.poll(wgpu::PollType::Wait { submission_index: idx, timeout: None })?;
     rx.recv()
         .map_err(|_| anyhow!("the GPU never returned the frame"))?
         .map_err(|e| anyhow!("reading the frame back from the GPU failed: {e}"))?;
@@ -404,10 +404,10 @@ fn render_video(scene: &mut Scene, mut child: Option<std::process::Child>, frame
         Ok(())
     });
 
-    let mut pending: VecDeque<(usize, wgpu::SubmissionIndex)> = VecDeque::new();
-    let drain = |scene: &Scene, pending: &mut VecDeque<(usize, wgpu::SubmissionIndex)>| -> Result<bool> {
+    let mut pending: VecDeque<(usize, Option<wgpu::SubmissionIndex>)> = VecDeque::new();
+    let drain = |scene: &Scene, pending: &mut VecDeque<(usize, Option<wgpu::SubmissionIndex>)>| -> Result<bool> {
         let (slot, idx) = pending.pop_front().unwrap();
-        scene.gpu.device.poll(wgpu::PollType::Wait { submission_index: Some(idx), timeout: None })?;
+        scene.gpu.device.poll(wgpu::PollType::Wait { submission_index: idx, timeout: None })?;
         let mut buf = back_rx.try_recv().unwrap_or_else(|_| vec![0u8; size as usize]);
         buf.copy_from_slice(&slots[slot].get_mapped_range(..)?);
         slots[slot].unmap();
