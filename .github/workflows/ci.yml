@@ -16,6 +16,7 @@ permissions:
 jobs:
   linux:
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -28,23 +29,39 @@ jobs:
           path: /tmp/apt-archives
           key: apt-${{ steps.image.outputs.version }}
           restore-keys: apt-
-      - name: Install ffmpeg and Mesa's software Vulkan driver
+      - name: Start installing ffmpeg and Mesa's software Vulkan driver
         run: |
           mkdir -p /tmp/apt-archives
-          sudo apt-get update
-          sudo apt-get install -y -o Dir::Cache::Archives=/tmp/apt-archives/ ffmpeg mesa-vulkan-drivers libvulkan1
-          sudo apt-get autoclean -o Dir::Cache::Archives=/tmp/apt-archives/
-          sudo rm -rf /tmp/apt-archives/lock /tmp/apt-archives/partial
+          (
+            set -e
+            sudo apt-get update -o Acquire::Languages=none -o Acquire::IndexTargets::deb::DEP-11::DefaultEnabled=false -o Acquire::IndexTargets::deb::CNF::DefaultEnabled=false
+            sudo apt-get install -y -o Dir::Cache::Archives=/tmp/apt-archives/ ffmpeg mesa-vulkan-drivers libvulkan1
+            sudo apt-get autoclean -o Dir::Cache::Archives=/tmp/apt-archives/
+            sudo rm -rf /tmp/apt-archives/lock /tmp/apt-archives/partial
+          ) > "$RUNNER_TEMP/apt.log" 2>&1 && echo 0 > "$RUNNER_TEMP/apt.status" || echo 1 > "$RUNNER_TEMP/apt.status" &
+      - name: Start writing third-party licenses
+        run: |
+          (scripts/third-party-licenses.sh notices/THIRD-PARTY-LICENSES.txt) > "$RUNNER_TEMP/licenses.log" 2>&1 && echo 0 > "$RUNNER_TEMP/licenses.status" || echo 1 > "$RUNNER_TEMP/licenses.status" &
       - run: rustup toolchain install
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: cargo fmt --check
       - name: Shell scripts pass shellcheck
         run: shellcheck bin/* .githooks/* scripts/*.sh
       - run: cargo clippy --all-targets --locked -- -D warnings
+      - name: Wait for ffmpeg and Mesa
+        run: |
+          until [ -f "$RUNNER_TEMP/apt.status" ]; do sleep 1; done
+          cat "$RUNNER_TEMP/apt.log"
+          exit "$(cat "$RUNNER_TEMP/apt.status")"
       - name: Test, rendering on the CPU
         run: cargo test --locked
       - name: Every dependency's license is one about.toml accepts
-        run: scripts/third-party-licenses.sh notices/THIRD-PARTY-LICENSES.txt
+        run: |
+          until [ -f "$RUNNER_TEMP/licenses.status" ]; do sleep 1; done
+          cat "$RUNNER_TEMP/licenses.log"
+          exit "$(cat "$RUNNER_TEMP/licenses.status")"
       - name: npm packages stage and pack
         run: |
           mkdir -p artifacts/linux-x64 && cp target/debug/yehi artifacts/linux-x64/
@@ -55,6 +72,7 @@ jobs:
 
   dependencies:
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -64,25 +82,43 @@ jobs:
 
   macos:
     runs-on: macos-15
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - run: rustup toolchain install && rustup target add x86_64-apple-darwin
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-      - run: cargo build --release --locked
-      - run: cargo test --bins --locked
-      - name: Cross-compile the Intel Mac build, as releases do
-        run: cargo build --locked --target x86_64-apple-darwin
-
-  windows:
-    runs-on: windows-latest
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - run: rustup toolchain install
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - run: cargo build --release --locked
+      - run: cargo test --release --bins --locked
+
+  macos-x64:
+    runs-on: macos-15
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install && rustup target add x86_64-apple-darwin
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Cross-compile the Intel Mac build, as releases do
+        run: cargo build --locked --target x86_64-apple-darwin
+
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: cargo build --locked
       - name: Unit tests (no GPU or ffmpeg on the runner)
         run: cargo test --bins --locked
@@ -90,6 +126,7 @@ jobs:
 
   msrv:
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -98,5 +135,18 @@ jobs:
         with:
           toolchain: "1.90"
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Check on the oldest supported Rust, Cargo.toml's rust-version
         run: cargo +1.90 check --locked --all-targets
+
+  check:
+    name: Check
+    if: ${{ always() }}
+    needs: [linux, dependencies, macos, macos-x64, windows, msrv]
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - env:
+          RESULTS: ${{ toJSON(needs) }}
+        run: jq -e 'all(.[]; .result == "success")' <<< "$RESULTS"
