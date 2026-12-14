@@ -39,7 +39,7 @@ jobs:
           echo "version=$v" >> "$GITHUB_OUTPUT"
 
   build:
-    needs: [version, checks]
+    needs: [version]
     strategy:
       fail-fast: true
       matrix:
@@ -100,7 +100,7 @@ jobs:
           path: notices
 
   publish:
-    needs: [version, build, notices]
+    needs: [version, checks, build, notices]
     runs-on: ubuntu-latest
     permissions:
       contents: write
