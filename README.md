@@ -1,10 +1,14 @@
 # Yehi
 
-Fast video rendering for AI agents. Describe a video as one JSON file (canvas, timeline, layers, keyframes, expressions) and `yehi` turns it into an MP4 in seconds: frames are composited on the GPU, converted to YUV there, and handed to the fastest encoder the machine has.
+Yehi is an open-source command-line tool that renders video from JSON, built for AI agents to drive. Describe a video as one JSON file (canvas, timeline, layers, keyframes, expressions) and `yehi` turns it into an MP4 in seconds: frames are composited on the GPU, converted to YUV there, and handed to the fastest encoder the machine has.
 
 The name is the Hebrew "let there be" of Genesis 1:3: you describe the video, and there it is.
 
 It does one thing. There's no editor, no timeline UI, and no browser: a spec goes in, a video comes out, and every frame is a pure function of time.
+
+![Twelve labeled frames from a nine-second vertical video: lettering that tracks in over a dark gradient, an italic line wiping on across a pale background, and three overlapping circles that blend where they meet](https://raw.githubusercontent.com/zhamann/yehi/main/docs/hello.jpg)
+
+That's `yehi sheet` on [examples/hello.json](examples/hello.json). The whole video is in that one file, apart from its fonts.
 
 ## How fast
 
@@ -81,7 +85,26 @@ The CLI is built to be driven by an agent:
 - `yehi sheet` puts a dozen labeled frames on one image in well under a second, so checking the work is cheap enough to do every time.
 - Frames are independent, so `--start`/`--end` render any part on its own.
 
-[skills/yehi/SKILL.md](skills/yehi/SKILL.md) is a skill for Claude Code and other agents that read skills: copy or link it into `~/.claude/skills/yehi/` to make `yehi` available in every project.
+[skills/yehi/SKILL.md](skills/yehi/SKILL.md) is a skill for Claude Code, Codex, and other agents that read skills. Install it with:
+
+```bash
+npx skills add zhamann/yehi
+```
+
+Then ask for a video in plain words, and the agent writes the spec, looks at the frames, and renders it.
+
+## How it compares
+
+[Remotion](https://www.remotion.dev) and [HyperFrames](https://github.com/heygen-com/hyperframes) also make videos from code, and both draw their frames in a browser. Yehi has its own GPU renderer, which is the main reason to choose it and the main reason not to.
+
+| | Yehi | Remotion | HyperFrames |
+|---|---|---|---|
+| You write | JSON | React components | HTML, CSS, and JavaScript |
+| Frames are drawn by | the GPU, through wgpu | headless Chrome | headless Chrome |
+| Preview | labeled frames on one image, or stills | an editor in the browser | an editor in the browser |
+| License | MIT | [source-available](https://github.com/remotion-dev/remotion/blob/main/LICENSE.md), paid for companies with more than 3 employees | Apache 2.0 |
+
+Choose one of the others if your video is made of web components, needs CSS layout, or will be edited by a person in a timeline. Choose Yehi if an agent or a script writes the video and you want it rendered quickly with nothing but a binary and ffmpeg. It also works where you'd otherwise call a hosted JSON-to-video API, because the rendering happens on your own machine.
 
 ## How it works
 
