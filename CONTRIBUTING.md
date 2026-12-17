@@ -21,13 +21,8 @@ cargo build --release && ./target/release/yehi video examples/hello.json -o x.mp
 
 ## Releasing
 
-Maintainers: set `version` in `Cargo.toml` and merge that change, then push a matching tag on a commit in `main`:
+Maintainers: set `version` in `Cargo.toml`, run `cargo build` so `Cargo.lock` follows, and merge that change as `chore: release X.Y.Z`.
 
-```bash
-git tag v0.2.0
-git push origin v0.2.0
-```
+When it lands on `main`, the release workflow runs the CI checks, builds the binary for each platform (Linux ones against glibc 2.17), and publishes the crate to crates.io, then `yehi-<platform>` and the launcher, `@zhamann/yehi`, to npm. Last, it creates the `vX.Y.Z` tag and a GitHub release with the binaries, their licenses, and `SHA256SUMS`. A prerelease version like `0.2.0-rc.1` publishes under npm's `next` tag, so `latest` stays on the newest stable release.
 
-The release workflow checks the tag matches `Cargo.toml` and is in `main`, runs the CI checks, builds the binary for each platform (Linux ones against glibc 2.17), publishes `yehi-<platform>` and then the launcher, `@zhamann/yehi`, to npm with provenance, and attaches the binaries, their licenses, and `SHA256SUMS` to a GitHub release. A prerelease tag like `v0.2.0-rc.1` publishes under npm's `next` tag, so `latest` stays on the newest stable release.
-
-Publishing uses npm trusted publishing for packages that have it set up (each package's settings on npmjs.com, with this repository and `release.yml`), and the `NPM_TOKEN` secret otherwise. A failed release can be re-run: versions already on npm are skipped.
+Publishing uses trusted publishing on both [crates.io](https://crates.io/docs/trusted-publishing) and [npm](https://docs.npmjs.com/trusted-publishers), so no token is stored. The crate and each npm package trust this repository's `release.yml` in the `release` environment, which runs only from `main`. A failed release can be re-run: versions already published are skipped.
