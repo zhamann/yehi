@@ -1,18 +1,20 @@
 # Yehi
 
-Yehi is an open-source command-line tool that renders video from JSON, built for AI agents to drive. Describe a video as one JSON file (canvas, timeline, layers, keyframes, expressions) and `yehi` turns it into an MP4 in seconds: frames are composited on the GPU, converted to YUV there, and handed to the fastest encoder the machine has.
+Yehi turns one JSON file into an MP4 on the GPU, with no browser. The nine-second 1080x1920 video below is [47 lines of JSON](examples/hello.json) and two font files, and it renders in about 1.5 seconds on an Apple M4.
 
-The name is the Hebrew "let there be" of Genesis 1:3: you describe the video, and there it is.
+![The example video playing at a reduced size. Genesis 1:3 writes on over a night sky, the sun rises over water as the word "light" appears, and the lines after it say what yehi does](https://raw.githubusercontent.com/zhamann/yehi/main/docs/hello.webp)
 
-It does one thing. There's no editor, no timeline UI, and no browser: a spec goes in, a video comes out, and every frame is a pure function of time.
+It's an open-source command-line tool built for an AI agent or a script to drive. You describe the video as one JSON file (canvas, timeline, layers, keyframes, expressions). `yehi docs` prints the whole spec, `yehi check` names the field that's wrong and says what's allowed there, and `yehi sheet` puts twelve labeled frames on one image in about 0.2 seconds, so an agent can look at its work after every change.
 
-![Twelve labeled frames from a nine-second vertical video: lettering that tracks in over a dark gradient, an italic line wiping on across a pale background, and three overlapping circles that blend where they meet](https://raw.githubusercontent.com/zhamann/yehi/main/docs/hello.jpg)
+![Twelve labeled frames from the same nine-second video, from the dark opening through the sunrise to the closing lines](https://raw.githubusercontent.com/zhamann/yehi/main/docs/hello.jpg)
 
 That's `yehi sheet` on [examples/hello.json](examples/hello.json). The whole video is in that one file, apart from its fonts.
 
+It does one thing. There's no editor, no timeline UI, and no browser. A spec goes in, a video comes out, and every frame is a pure function of time. It's quick because frames are composited on the GPU, converted to YUV there, and handed to the fastest encoder the machine has.
+
 ## How fast
 
-A real 64-second 1080x1920 social video (14 scenes of engraved plates, kinetic type, slot reveals, write-ons, camera shake, grain, vignette, a dozen shader passes; not in this repo) on an Apple M4:
+A real 64-second 1080x1920 social video (14 scenes of engraved plates, kinetic type, slot reveals, write-ons, camera shake, grain, vignette and a dozen shader passes, which isn't in this repo) on an Apple M4:
 
 | | Time |
 |---|---|
@@ -22,7 +24,7 @@ A real 64-second 1080x1920 social video (14 scenes of engraved plates, kinetic t
 | `yehi sheet` (12 labeled frames) or `yehi still` | under 1 s |
 | Linux container, no GPU (software Vulkan), draft | 53 s |
 
-The same video took 115 s with the Python and numpy renderer yehi replaced. The compositor alone runs at about 600 frames a second at 1080x1920; the rest is the encoder. [examples/hello.json](examples/hello.json), 9 seconds, renders in about 1.4 s on the same machine.
+The same video took 115 s with the Python and numpy renderer yehi replaced. The compositor alone runs at about 600 frames a second at 1080x1920, and the rest of the time goes to the encoder. [examples/hello.json](examples/hello.json), 9 seconds, renders in about 1.5 s on the same machine.
 
 ## Install
 
@@ -72,7 +74,7 @@ A spec:
 }
 ```
 
-Layers are images, videos, text, rects, ellipses, shaders, and groups. Animatable properties (position, scale, rotation, opacity, colors, sizes, clips and more) can be a number, a math expression of time (`"540 + 20 * sin(t * 3)"`), or keyframes with easing. Text is shaped with kerning and can animate its tracking or each glyph. Layers can be clipped, wiped on, masked, and blended; groups make scenes and can be isolated into their own layer. Shader layers run your WGSL per pixel and can read what's beneath them, for gradients, grain, grades, and anything else procedural. Audio files and video soundtracks are mixed in the same pass, optionally normalized to a loudness target.
+Layers are images, videos, text, rects, ellipses, shaders, and groups. Animatable properties (position, scale, rotation, opacity, colors, sizes, clips and more) can be a number, a math expression of time (`"540 + 20 * sin(t * 3)"`), or keyframes with easing. Text is shaped with kerning and can animate its tracking or each glyph. Layers can be clipped, wiped on, masked, and blended, and groups make scenes and can be isolated into their own layer. Shader layers run your WGSL per pixel and can read what's beneath them, for gradients, grain, grades, and anything else procedural. Audio files and video soundtracks are mixed in the same pass, optionally normalized to a loudness target.
 
 [docs/spec.md](docs/spec.md) is the complete reference (`yehi docs` prints it), and [examples/hello.json](examples/hello.json) is a 9-second example using most of it.
 
@@ -109,15 +111,23 @@ Choose one of the others if your video is made of web components, needs CSS layo
 ## How it works
 
 - **Load once.** The spec is parsed and validated, then images and masks are decoded and mipmapped in parallel, text is shaped (swash) into a shared glyph atlas, and shader layers are compiled (naga checks them first, so a mistake is an error message, not a crash).
-- **Each frame is a draw list.** Evaluating the layer tree at a time gives one buffer of instanced quads and a few ops; consecutive quads with the same texture batch into one draw. Isolated groups and shaders that read their backdrop split the render pass only where they must.
+- **Each frame is a draw list.** Evaluating the layer tree at a time gives one buffer of instanced quads and a few ops, and consecutive quads with the same texture batch into one draw. Isolated groups and shaders that read their backdrop split the render pass only where they must.
 - **The GPU does the pixels** ([wgpu](https://wgpu.rs): Metal, Vulkan, DX12), compositing premultiplied color in 16-bit float, then converting to dithered BT.709 YUV 4:2:0 in a compute shader so the CPU only copies 3 MB a frame.
 - **Everything overlaps.** Four frames are in flight: while the GPU draws one, earlier ones are copied back and piped to ffmpeg on another thread, which encodes with VideoToolbox on macOS, NVENC on NVIDIA, or x264/x265 elsewhere.
 
-Because a frame depends only on its time, a render can be split across processes or machines and the parts joined; `--start`/`--end` is the building block for that.
+Because a frame depends only on its time, a render can be split across processes or machines and the parts joined, with `--start`/`--end` as the building block.
 
 ## Contributing
 
-Bug reports and pull requests are welcome; [CONTRIBUTING.md](CONTRIBUTING.md) covers building, testing, and the project's rules. Report security issues privately, as [SECURITY.md](SECURITY.md) describes.
+Bug reports and pull requests are welcome, and [CONTRIBUTING.md](CONTRIBUTING.md) covers building, testing, and the project's rules. Report security issues privately, as [SECURITY.md](SECURITY.md) describes.
+
+## The name
+
+The name is the Hebrew "let there be" of Genesis 1:3, because you describe the video and there it is.
+
+## Author
+
+Built by [Zac Hamann](https://zhamann.com), with a [write-up](https://zhamann.com/projects/yehi/) of how it's built. Zac also makes [jethro](https://github.com/zhamann/jethro), which is cron for AI agents, [beka](https://github.com/zhamann/beka), which keeps household finances for an AI agent, and [manna](https://github.com/zhamann/manna), a self-hosted recipe app.
 
 ## License
 
