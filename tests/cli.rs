@@ -23,13 +23,12 @@ fn example_checks() {
 #[test]
 fn still_draws_the_frame() {
     let p = tmp("still.png");
-    yehi(&["still", "examples/hello.json", "2", "-o", p.to_str().unwrap()]);
+    yehi(&["still", "examples/hello.json", "5", "-o", p.to_str().unwrap()]);
     let img = image::open(&p).unwrap().to_rgba8();
     assert_eq!(img.dimensions(), (1080, 1920));
-    let amber_block_beside_its_letters = img.get_pixel(300, 1100);
-    let px = amber_block_beside_its_letters;
-    assert!(px[0] > 180 && px[1] > 130 && px[2] < 150, "expected the amber block, got {px:?}");
-    let sky = img.get_pixel(540, 200);
+    let sun = img.get_pixel(540, 1320);
+    assert!(sun[0] > 220 && sun[1] > 200 && sun[2] > 150, "expected the risen sun, got {sun:?}");
+    let sky = img.get_pixel(540, 120);
     assert!(sky[0] < 80 && sky[2] < 90, "expected dark sky, got {sky:?}");
 }
 

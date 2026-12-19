@@ -1,12 +1,12 @@
 # Yehi
 
-Yehi turns one JSON file into an MP4 on the GPU, with no browser. The nine-second 1080x1920 video below is [49 lines of JSON](examples/hello.json) and two font files, and it renders in about 1.5 seconds on an Apple M4.
+Yehi turns one JSON file into an MP4 on the GPU, with no browser. The nine-second 1080x1920 video below is [47 lines of JSON](examples/hello.json) and two font files, and it renders in about 1.5 seconds on an Apple M4.
 
-![The example video playing at a reduced size, with lettering that tracks in over a dark gradient, an italic line wiping on across a pale background, and three overlapping circles that blend where they meet](https://raw.githubusercontent.com/zhamann/yehi/main/docs/hello.webp)
+![The example video playing at a reduced size. Genesis 1:3 writes on over a night sky, the sun rises over water as the word "light" appears, and the lines after it say what yehi does](https://raw.githubusercontent.com/zhamann/yehi/main/docs/hello.webp)
 
 It's an open-source command-line tool built for an AI agent or a script to drive. You describe the video as one JSON file (canvas, timeline, layers, keyframes, expressions). `yehi docs` prints the whole spec, `yehi check` names the field that's wrong and says what's allowed there, and `yehi sheet` puts twelve labeled frames on one image in about 0.2 seconds, so an agent can look at its work after every change.
 
-![Twelve labeled frames from a nine-second vertical video: lettering that tracks in over a dark gradient, an italic line wiping on across a pale background, and three overlapping circles that blend where they meet](https://raw.githubusercontent.com/zhamann/yehi/main/docs/hello.jpg)
+![Twelve labeled frames from the same nine-second video, from the dark opening through the sunrise to the closing lines](https://raw.githubusercontent.com/zhamann/yehi/main/docs/hello.jpg)
 
 That's `yehi sheet` on [examples/hello.json](examples/hello.json). The whole video is in that one file, apart from its fonts.
 
