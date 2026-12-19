@@ -1,10 +1,10 @@
 # Yehi
 
-Yehi is an open-source command-line tool that renders video from JSON, built for AI agents to drive. Describe a video as one JSON file (canvas, timeline, layers, keyframes, expressions) and `yehi` turns it into an MP4 in seconds: frames are composited on the GPU, converted to YUV there, and handed to the fastest encoder the machine has.
+Yehi is an open-source command-line tool that renders video from JSON, built for AI agents to drive. Describe a video as one JSON file (canvas, timeline, layers, keyframes, expressions) and `yehi` turns it into an MP4 in seconds, because frames are composited on the GPU, converted to YUV there, and handed to the fastest encoder the machine has.
 
-The name is the Hebrew "let there be" of Genesis 1:3: you describe the video, and there it is.
+The name is the Hebrew "let there be" of Genesis 1:3, because you describe the video and there it is.
 
-It does one thing. There's no editor, no timeline UI, and no browser: a spec goes in, a video comes out, and every frame is a pure function of time.
+It does one thing. There's no editor, no timeline UI, and no browser. A spec goes in, a video comes out, and every frame is a pure function of time.
 
 ![Twelve labeled frames from a nine-second vertical video: lettering that tracks in over a dark gradient, an italic line wiping on across a pale background, and three overlapping circles that blend where they meet](https://raw.githubusercontent.com/zhamann/yehi/main/docs/hello.jpg)
 
@@ -118,6 +118,10 @@ Because a frame depends only on its time, a render can be split across processes
 ## Contributing
 
 Bug reports and pull requests are welcome; [CONTRIBUTING.md](CONTRIBUTING.md) covers building, testing, and the project's rules. Report security issues privately, as [SECURITY.md](SECURITY.md) describes.
+
+## Author
+
+Built by [Zac Hamann](https://zhamann.com), with a [write-up](https://zhamann.com/projects/yehi/) of how it's built. Zac also makes [jethro](https://github.com/zhamann/jethro), which is cron for AI agents, [beka](https://github.com/zhamann/beka), which keeps household finances for an AI agent, and [manna](https://github.com/zhamann/manna), a self-hosted recipe app.
 
 ## License
 
