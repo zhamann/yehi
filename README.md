@@ -1,14 +1,14 @@
 # Yehi
 
-Yehi turns one JSON file into an MP4 on the GPU, with no browser. The nine-second 1080x1920 video below is [47 lines of JSON](examples/hello.json) and two font files, and it renders in about 1.5 seconds on an Apple M4.
+Yehi turns one JSON file into an MP4 on the GPU, with no browser. The nine-second 1080x1920 video below is [43 lines of JSON](examples/hello.json) and one font file, and it renders in about 1.5 seconds on an Apple M4.
 
-![The example video playing at a reduced size. Genesis 1:3 writes on over a night sky, the sun rises over water as the word "light" appears, and the lines after it say what yehi does](https://raw.githubusercontent.com/zhamann/yehi/main/docs/hello.webp)
+![A purple asterisk spins, three orange bars slide, and a green ball bounces above the words “Spin”, “Slide”, and “Bounce”](https://raw.githubusercontent.com/zhamann/yehi/main/docs/hello.webp)
 
 It's an open-source command-line tool built for an AI agent or a script to drive. You describe the video as one JSON file (canvas, timeline, layers, keyframes, expressions). `yehi docs` prints the whole spec, `yehi check` names the field that's wrong and says what's allowed there, and `yehi sheet` puts twelve labeled frames on one image in about 0.2 seconds, so an agent can look at its work after every change.
 
-![Twelve labeled frames from the same nine-second video, from the dark opening through the sunrise to the closing lines](https://raw.githubusercontent.com/zhamann/yehi/main/docs/hello.jpg)
+![Twelve frames labeled with their timestamps, four each from Spin, Slide, and Bounce](https://raw.githubusercontent.com/zhamann/yehi/main/docs/hello.jpg)
 
-That's `yehi sheet` on [examples/hello.json](examples/hello.json). The whole video is in that one file, apart from its fonts.
+That's `yehi sheet` on [examples/hello.json](examples/hello.json). The only other file it needs is [Inter Bold](examples/fonts/Inter-Bold.ttf).
 
 It does one thing. There's no editor, no timeline UI, and no browser. A spec goes in, a video comes out, and every frame is a pure function of time. It's quick because frames are composited on the GPU, converted to YUV there, and handed to the fastest encoder the machine has.
 
@@ -65,7 +65,7 @@ A spec:
   "width": 1080, "height": 1920, "fps": 30, "duration": 3, "background": "#14131a",
   "layers": [
     {"type": "shader", "effect": "linear_gradient", "params": {"color_a": "#1d1b2a", "color_b": "#3a3150"}},
-    {"type": "text", "text": "EVERY FRAME", "font": "fonts/EBGaramond-SemiBold.ttf", "font_size": 60,
+    {"type": "text", "text": "EVERY FRAME", "font": "fonts/Inter-Bold.ttf", "font_size": 60,
      "color": "#f3ead8", "tracking": "0.18 + 0.5 * (1 - outExpo(t / 0.6))", "opacity": "clamp(t / 0.3, 0, 1)"},
     {"type": "rect", "size": [560, 170], "color": "#e8b27a", "position": [540, 1100], "start": 1,
      "reveal": {"progress": "outExpo(t / 0.3)", "angle": -90}},
@@ -76,7 +76,7 @@ A spec:
 
 Layers are images, videos, text, rects, ellipses, shaders, and groups. Animatable properties (position, scale, rotation, opacity, colors, sizes, clips and more) can be a number, a math expression of time (`"540 + 20 * sin(t * 3)"`), or keyframes with easing. Text is shaped with kerning and can animate its tracking or each glyph. Layers can be clipped, wiped on, masked, and blended, and groups make scenes and can be isolated into their own layer. Shader layers run your WGSL per pixel and can read what's beneath them, for gradients, grain, grades, and anything else procedural. Audio files and video soundtracks are mixed in the same pass, optionally normalized to a loudness target.
 
-[docs/spec.md](docs/spec.md) is the complete reference (`yehi docs` prints it), and [examples/hello.json](examples/hello.json) is a 9-second example using most of it.
+[docs/spec.md](docs/spec.md) is the complete reference (`yehi docs` prints it), and [examples/hello.json](examples/hello.json) shows how to animate shapes with expressions and slide between scenes with keyframes.
 
 ## For agents
 
@@ -131,4 +131,4 @@ Built by [Zac Hamann](https://zhamann.com), with a [write-up](https://zhamann.co
 
 ## License
 
-[MIT](LICENSE). The binaries also include Rust crates under their own permissive licenses, listed in the `THIRD-PARTY-LICENSES.txt` that ships with each one. The example's EB Garamond fonts are under the [SIL Open Font License](examples/fonts/OFL.txt).
+[MIT](LICENSE). The binaries also include Rust crates under their own permissive licenses, listed in the `THIRD-PARTY-LICENSES.txt` that ships with each one. The example uses Inter Bold under the [SIL Open Font License](examples/fonts/OFL.txt).

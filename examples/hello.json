@@ -1,47 +1,43 @@
 {
-  "width": 1080, "height": 1920, "fps": 30, "duration": 9, "background": "#05060c",
+  "width": 1080, "height": 1920, "fps": 30, "duration": 9, "background": "#dedfff",
   "layers": [
-    {"type": "shader", "name": "dawn over water",
-     "params": {"rise": "0.8 * outCubic((time - 1.8) / 2.4) + 0.2 * clamp((time - 1.8) / 7.2, 0, 1)"},
-     "code": "let hy = 0.74; let asp = res.y / res.x; let depth = clamp((uv.y - hy) / (1.0 - hy), 0.0, 1.0); var q = uv; if (uv.y > hy) { let w = noise(vec2f(uv.x * 6.0 + time * 0.2, depth * 40.0 - time * 1.1)) - 0.5; q = vec2f(uv.x + w * 0.04 * (0.2 + depth), hy - (uv.y - hy) * 0.9); } let sun = vec2f(0.5, hy + 0.09 - 0.15 * rise); let d = length(vec2f(q.x - sun.x, (q.y - sun.y) * asp)); let k = clamp(q.y / hy, 0.0, 1.0); let night = mix(vec3f(0.024, 0.029, 0.063), vec3f(0.059, 0.075, 0.150), k); let dawn = mix(mix(vec3f(0.055, 0.070, 0.170), vec3f(0.42, 0.20, 0.33), pow(k, 2.6)), vec3f(0.98, 0.55, 0.30), pow(k, 7.0)); var c = mix(night, dawn, rise); c += vec3f(1.0, 0.72, 0.38) * exp(-d * d * 16.0) * rise * 0.9; c += vec3f(0.9, 0.42, 0.22) * exp(-d * 3.2) * rise * 0.35; if (uv.y > hy) { c = c * mix(0.5, 0.14, depth) + vec3f(0.008, 0.012, 0.028); let band = exp(-pow((uv.x - 0.5) / (0.03 + 0.15 * depth), 2.0)); let streak = smoothstep(0.5, 0.8, noise(vec2f(uv.x * 5.0 + time * 0.3, depth * 64.0 - time * 1.4))); c += vec3f(1.0, 0.76, 0.44) * band * streak * rise * (1.0 - 0.55 * depth); } else { c = mix(c, vec3f(1.0, 0.96, 0.84), smoothstep(0.112, 0.106, d) * step(0.001, rise)); let cell = floor(px / 8.0); let twinkle = 0.6 + 0.4 * sin(time * 3.0 + hash(cell + 7.0) * 40.0); let star = step(0.988, hash(cell)) * smoothstep(0.42, 0.0, length(fract(px / 8.0) - 0.5)); c += vec3f(star * twinkle * (1.0 - rise) * (1.0 - 0.7 * k)); } return vec4f(c, 1.0);"},
-
-    {"type": "group", "name": "the verse", "duration": 3.5, "opacity": "1 - clamp((t - 3.05) / 0.45, 0, 1)", "layers": [
-      {"type": "text", "text": "GENESIS 1:3", "font": "fonts/EBGaramond-SemiBold.ttf", "font_size": 34, "color": "#d9b77e",
-       "position": [540, 400], "start": 0.15, "tracking": "0.42 + 0.3 * (1 - outExpo(t / 0.9))", "opacity": "clamp(t / 0.5, 0, 1)"},
-      {"type": "text", "text": "And God said,", "font": "fonts/EBGaramond-Italic.ttf", "font_size": 92, "color": "#f6efe2",
-       "position": [540, "540 + 24 * (1 - outExpo(t / 0.7))"], "start": 0.5, "opacity": "clamp(t / 0.5, 0, 1)"},
-      {"type": "text", "text": "Let there be", "font": "fonts/EBGaramond-Italic.ttf", "font_size": 132, "color": "#f6efe2",
-       "position": [540, 690], "start": 1.15, "reveal": {"progress": "clamp(t / 0.75, 0, 1)", "softness": 90}},
-      {"type": "text", "text": "light", "font": "fonts/EBGaramond-Italic.ttf", "font_size": 300, "color": "#fff3d6",
-       "position": [540, 935], "box": "ink", "start": 1.9,
-       "glyphs": {"opacity": "clamp((t - i * 0.07) / 0.3, 0, 1)", "offset": [0, "60 * (1 - outExpo(clamp((t - i * 0.07) / 0.7, 0, 1)))"]}}
+    {"type": "group", "name": "Spin", "position": [
+      {"t": 2.6, "v": [540, 960]}, {"t": 3, "v": [-540, 960], "ease": "inOutSine"},
+      {"t": 8.6, "v": [1620, 960], "ease": "hold"}, {"t": 9, "v": [540, 960], "ease": "inOutSine"}
+    ], "layers": [
+      {"type": "group", "position": [540, 790], "rotation": "60 * t", "layers": [
+        {"type": "rect", "size": [650, 104], "radius": 52, "color": "#4338f5"},
+        {"type": "rect", "size": [650, 104], "radius": 52, "color": "#4338f5", "rotation": 36},
+        {"type": "rect", "size": [650, 104], "radius": 52, "color": "#4338f5", "rotation": 72},
+        {"type": "rect", "size": [650, 104], "radius": 52, "color": "#4338f5", "rotation": 108},
+        {"type": "rect", "size": [650, 104], "radius": 52, "color": "#4338f5", "rotation": 144}
+      ]},
+      {"type": "text", "text": "Spin", "font": "fonts/Inter-Bold.ttf", "font_size": 216,
+       "color": "#161435", "tracking": -0.055, "position": [540, 1350], "box": "ink"}
     ]},
 
-    {"type": "group", "name": "the name", "start": 3.5, "duration": 2.3,
-     "opacity": "clamp(t / 0.4, 0, 1) * (1 - clamp((t - 1.9) / 0.4, 0, 1))", "layers": [
-      {"type": "text", "text": "yehi", "font": "fonts/EBGaramond-Italic.ttf", "font_size": 360, "color": "#f6efe2",
-       "position": [540, 640], "box": "ink",
-       "glyphs": {"opacity": "clamp((t - i * 0.06) / 0.25, 0, 1)", "scale": "0.7 + 0.3 * outBack(clamp((t - i * 0.06) / 0.5, 0, 1))"}},
-      {"type": "rect", "size": [140, 3], "color": "#d9b77e", "position": [540, 880], "start": 0.5,
-       "reveal": {"progress": "outExpo(t / 0.5)"}},
-      {"type": "text", "text": "HEBREW FOR “LET THERE BE”", "font": "fonts/EBGaramond-SemiBold.ttf", "font_size": 36, "color": "#d9b77e",
-       "position": [540, 950], "start": 0.7, "tracking": 0.3, "opacity": "clamp(t / 0.5, 0, 1)"}
+    {"type": "group", "name": "Slide", "start": 2.6, "duration": 3.4, "position": [
+      {"t": 0, "v": [1620, 960]}, {"t": 0.4, "v": [540, 960], "ease": "inOutSine"},
+      {"t": 3, "v": [540, 960]}, {"t": 3.4, "v": [-540, 960], "ease": "inOutSine"}
+    ], "layers": [
+      {"type": "rect", "size": [1080, 1920], "color": "#ffe2cc"},
+      {"type": "rect", "size": [540, 166], "radius": 83, "color": "#f54a16", "position": ["540 + 130 * sin(t * 5)", 590]},
+      {"type": "rect", "size": [540, 166], "radius": 83, "color": "#f54a16", "position": ["540 - 130 * sin(t * 5)", 790]},
+      {"type": "rect", "size": [540, 166], "radius": 83, "color": "#f54a16", "position": ["540 + 130 * sin(t * 5)", 990]},
+      {"type": "text", "text": "Slide", "font": "fonts/Inter-Bold.ttf", "font_size": 216,
+       "color": "#391908", "tracking": -0.055, "position": [540, 1350], "box": "ink"}
     ]},
 
-    {"type": "group", "name": "the tool", "start": 5.8, "duration": 3.2, "layers": [
-      {"type": "text", "text": "Describe a video", "font": "fonts/EBGaramond-Italic.ttf", "font_size": 118, "color": "#f6efe2",
-       "position": [540, 560], "start": 0.1, "reveal": {"progress": "clamp(t / 0.6, 0, 1)", "softness": 90}},
-      {"type": "text", "text": "in one JSON file,", "font": "fonts/EBGaramond-Italic.ttf", "font_size": 118, "color": "#f6efe2",
-       "position": [540, 700], "start": 0.5, "reveal": {"progress": "clamp(t / 0.6, 0, 1)", "softness": 90}},
-      {"type": "text", "text": "and there it is.", "font": "fonts/EBGaramond-Italic.ttf", "font_size": 150, "color": "#fff3d6",
-       "position": [540, 900], "start": 1.1, "max_width": 920,
-       "glyphs": {"opacity": "clamp((t - i * 0.03) / 0.25, 0, 1)", "offset": [0, "40 * (1 - outExpo(clamp((t - i * 0.03) / 0.6, 0, 1)))"]}},
-      {"type": "text", "text": "RENDERED ON THE GPU · NO BROWSER", "font": "fonts/EBGaramond-SemiBold.ttf", "font_size": 30, "color": "#f0dcae",
-       "position": [540, 1075], "start": 1.5, "tracking": 0.24, "opacity": "clamp(t / 0.5, 0, 1)"}
-    ]},
-
-    {"type": "shader", "effect": "vignette", "params": {"amount": 0.45, "color": "#03040a"}},
-    {"type": "shader", "effect": "grain", "params": {"amount": 0.03}},
-    {"type": "rect", "name": "fade to night", "size": [1080, 1920], "color": "#05060c", "start": 8.45, "opacity": "clamp(t / 0.5, 0, 1)"}
+    {"type": "group", "name": "Bounce", "start": 5.6, "position": [
+      {"t": 0, "v": [1620, 960]}, {"t": 0.4, "v": [540, 960], "ease": "inOutSine"},
+      {"t": 3, "v": [540, 960]}, {"t": 3.4, "v": [-540, 960], "ease": "inOutSine"}
+    ], "layers": [
+      {"type": "rect", "size": [1080, 1920], "color": "#ccf6dd"},
+      {"type": "ellipse", "size": [360, 360], "color": "#00845c",
+       "position": [540, "770 + 270 * (2 * fract(t) - 1) ^ 2"], "anchor": [0.5, 1]},
+      {"type": "rect", "size": [600, 58], "radius": 29, "color": "#00845c", "position": [540, 1069]},
+      {"type": "text", "text": "Bounce", "font": "fonts/Inter-Bold.ttf", "font_size": 216,
+       "color": "#092e24", "tracking": -0.055, "position": [540, 1350], "box": "ink"}
+    ]}
   ]
 }
