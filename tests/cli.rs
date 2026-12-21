@@ -26,10 +26,10 @@ fn still_draws_the_frame() {
     yehi(&["still", "examples/hello.json", "5", "-o", p.to_str().unwrap()]);
     let img = image::open(&p).unwrap().to_rgba8();
     assert_eq!(img.dimensions(), (1080, 1920));
-    let sun = img.get_pixel(540, 1320);
-    assert!(sun[0] > 220 && sun[1] > 200 && sun[2] > 150, "expected the risen sun, got {sun:?}");
-    let sky = img.get_pixel(540, 120);
-    assert!(sky[0] < 80 && sky[2] < 90, "expected dark sky, got {sky:?}");
+    let bar = img.get_pixel(800, 790);
+    assert!(bar[0] > 220 && bar[1] < 100 && bar[2] < 50, "expected the orange middle bar, got {bar:?}");
+    let background = img.get_pixel(800, 590);
+    assert!(background[0] > 240 && background[1] > 210 && background[2] > 180, "expected peach, got {background:?}");
 }
 
 #[test]
