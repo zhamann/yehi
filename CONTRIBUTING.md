@@ -7,7 +7,7 @@ Thanks for helping. yehi is a renderer and stays one: a JSON spec goes in, a vid
 You need [rustup](https://rustup.rs), which installs the compiler `rust-toolchain.toml` pins, [ffmpeg](https://ffmpeg.org), [cargo-deny](https://github.com/EmbarkStudios/cargo-deny) (`cargo install --locked cargo-deny`) and [shellcheck](https://www.shellcheck.net). The end-to-end tests render on the GPU, or on the CPU through a software Vulkan driver on Linux (`apt install mesa-vulkan-drivers`).
 
 ```bash
-bin/verify                              # every local check CI runs: fmt, clippy, tests, cargo deny, shellcheck
+bin/verify                              # the checks CI runs on Linux: fmt, clippy, tests, the oldest supported Rust, cargo deny, shellcheck
 cargo build --release && ./target/release/yehi video examples/hello.json -o x.mp4 --benchmark
 ```
 

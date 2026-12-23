@@ -35,9 +35,12 @@ run() {
   summary+=("ok    $name ($((SECONDS - start))s)")
 }
 
+oldest_rust=$(sed -n 's/^rust-version = "\(.*\)"$/\1/p' Cargo.toml)
+
 run "format" cargo fmt --check
 run "clippy" cargo clippy --all-targets --locked -- -D warnings
 run "tests" cargo test --locked
+run "oldest supported Rust" cargo "+$oldest_rust" check --all-targets --locked
 run "dependencies" cargo deny check
 run "shell scripts" shellcheck bin/* .githooks/* scripts/*.sh
 
