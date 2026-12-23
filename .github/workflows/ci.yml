@@ -69,7 +69,7 @@ jobs:
           npx yehi check examples/hello.json
 
   macos:
-    runs-on: macos-15
+    runs-on: macos-15-intel
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -81,8 +81,8 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: cargo build --release --locked
       - run: cargo test --release --bins --locked
-      - name: Cross-compile the Intel Mac build, as releases do
-        run: rustup target add x86_64-apple-darwin && cargo build --locked --target x86_64-apple-darwin
+      - name: Cross-compile the Apple silicon build, as releases do
+        run: rustup target add aarch64-apple-darwin && cargo build --locked --target aarch64-apple-darwin
 
   windows:
     runs-on: windows-latest
