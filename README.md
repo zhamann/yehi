@@ -127,7 +127,7 @@ The name is the Hebrew "let there be" of Genesis 1:3, because you describe the v
 
 ## Author
 
-Built by [Zac Hamann](https://zhamann.com), with a [write-up](https://zhamann.com/projects/yehi/) of how it's built. Zac also makes [jethro](https://github.com/zhamann/jethro), which is cron for AI agents, [beka](https://github.com/zhamann/beka), which keeps household finances for an AI agent, and [manna](https://github.com/zhamann/manna), a self-hosted recipe app.
+Built by [Zac Hamann](https://zhamann.com), with a [write-up](https://zhamann.com/projects/yehi/) of how it's built. Zac also makes [jethro](https://github.com/zhamann/jethro), which is cron for AI agents, [goshen](https://github.com/zhamann/goshen), which deploys web apps to your own server, [beka](https://github.com/zhamann/beka), which keeps household finances for an AI agent, and [manna](https://github.com/zhamann/manna), a self-hosted recipe app.
 
 ## License
 
