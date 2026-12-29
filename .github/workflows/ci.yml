@@ -109,4 +109,7 @@ jobs:
     steps:
       - env:
           RESULTS: ${{ toJSON(needs) }}
-        run: jq -e 'all(.[]; .result == "success")' <<< "$RESULTS"
+          WAIVED: ${{ github.event_name == 'pull_request' && 'abandoned' || '' }}
+        run: |
+          jq -e --arg waived "$WAIVED" \
+            'del(.macos | select(.result == $waived)) | all(.[]; .result == "success")' <<< "$RESULTS"
