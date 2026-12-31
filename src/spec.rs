@@ -554,14 +554,12 @@ impl<'de> Deserialize<'de> for Param {
     fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
         let value = Value::deserialize(d)?;
         let scalar = |v: &Value| Scalar::parse(v, Scope::Layer);
-        let parts = match &value {
-            Value::String(hex) if hex.starts_with('#') => {
-                parse_hex(hex).map(|color| color.map(|x| Scalar::constant([x])).to_vec())
-            }
-            Value::Array(parts) if (2..=4).contains(&parts.len()) && keyframes(&value).is_none() => {
-                parts.iter().map(scalar).collect()
-            }
-            _ => scalar(&value).map(|x| vec![x]),
+        let hex = value.as_str().filter(|text| text.starts_with('#'));
+        let list = value.as_array().filter(|parts| (2..=4).contains(&parts.len()) && keyframes(&value).is_none());
+        let parts = match (hex, list) {
+            (Some(hex), _) => parse_hex(hex).map(|color| color.map(|x| Scalar::constant([x])).to_vec()),
+            (None, Some(parts)) => parts.iter().map(scalar).collect(),
+            (None, None) => scalar(&value).map(|x| vec![x]),
         };
         parts.map(Param).map_err(D::Error::custom)
     }
@@ -630,10 +628,8 @@ mod tests {
         assert_eq!(c.frames, 60);
         assert_eq!(c.layers.len(), 2);
         assert_eq!(c.layers[1].duration, 1.0);
-        match &c.layers[1].kind {
-            Kind::Group { layers, .. } => assert_eq!(layers[0].duration, 1.0),
-            _ => panic!(),
-        }
+        let Kind::Group { layers, .. } = &c.layers[1].kind else { panic!() };
+        assert_eq!(layers[0].duration, 1.0);
     }
 
     #[test]

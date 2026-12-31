@@ -33,6 +33,16 @@ pedantic = { level = "warn", priority = -1 }
 cast_possible_truncation = "allow"
 cast_precision_loss = "allow"
 cast_sign_loss = "allow"
+allow_attributes = "warn"
+allow_attributes_without_reason = "warn"
+excessive_nesting = "warn"
+expect_used = "warn"
+let_underscore_must_use = "warn"
+map_err_ignore = "warn"
+panic = "warn"
+string_slice = "warn"
+unwrap_used = "warn"
+wildcard_enum_match_arm = "warn"
 
 [profile.release]
 strip = true
