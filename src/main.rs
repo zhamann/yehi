@@ -12,8 +12,8 @@ mod video;
 use anyhow::{Result, anyhow, bail};
 use clap::{Parser, Subcommand};
 use encode::{Codec, Opts, Quality};
-use gpu::Gpu;
-use scene::Scene;
+use gpu::{Converter, Gpu, PixelFormat};
+use scene::{Frame, Scene};
 use std::collections::VecDeque;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -136,7 +136,7 @@ fn check(spec: &Path) -> Result<()> {
     let mut scene = Scene::load(&comp, gpu)?;
     let mut draws = 0;
     for f in [0, comp.frames / 2, comp.frames - 1] {
-        draws = draws.max(scene.frame(f)?.inst.len());
+        draws = draws.max(scene.frame(f)?.instances.len());
     }
     println!(
         "ok: {}x{} at {} fps, {:.2}s ({} frames), {} top-level layers, up to {draws} quads a frame; loaded in {:.2}s",
@@ -326,61 +326,44 @@ fn save(img: &image::RgbaImage, path: &Path) -> Result<()> {
     Ok(())
 }
 
-fn record_frame(scene: &mut Scene, f: u32, out: &wgpu::Buffer, yuv: bool) -> Result<wgpu::CommandEncoder> {
-    let fr = scene.frame(f)?;
-    scene.gpu.upload(&fr.inst, &fr.uniforms);
-    let mut enc = scene.gpu.device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
-    scene.gpu.record(&mut enc, scene.main, scene.comp.background, &fr.ops);
-    scene.gpu.convert(&mut enc, scene.main, out, f, yuv);
-    Ok(enc)
-}
-
-fn storage(gpu: &Gpu, size: u64) -> wgpu::Buffer {
-    gpu.device.create_buffer(&wgpu::BufferDescriptor {
-        label: Some("converted"),
-        size,
-        usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
-        mapped_at_creation: false,
-    })
-}
-
-fn readback(gpu: &Gpu, size: u64) -> wgpu::Buffer {
-    gpu.device.create_buffer(&wgpu::BufferDescriptor {
-        label: Some("readback"),
-        size,
-        usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
-        mapped_at_creation: false,
-    })
+/// Draw a frame and copy its converted pixels to a buffer.
+fn submit_frame(
+    scene: &mut Scene,
+    frame: u32,
+    converter: &Converter,
+    into: &wgpu::Buffer,
+) -> Result<Option<wgpu::SubmissionIndex>> {
+    let Frame { instances, ops } = scene.frame(frame)?;
+    let gpu = &mut scene.gpu;
+    gpu.write_instances(&instances);
+    let mut enc = gpu.device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+    gpu.record(&mut enc, &scene.main, scene.comp.background, &ops);
+    gpu.convert(&mut enc, converter, frame, into);
+    Ok(gpu.queue.submit([enc.finish()]))
 }
 
 fn still(scene: &mut Scene, f: u32) -> Result<image::RgbaImage> {
-    let (w, h) = (scene.comp.width, scene.comp.height);
-    let size = u64::from(w * h * 4);
-    let buf = storage(&scene.gpu, size);
-    let rb = readback(&scene.gpu, size);
-    let mut enc = record_frame(scene, f, &buf, false)?;
-    enc.copy_buffer_to_buffer(&buf, 0, &rb, 0, size);
-    let idx = scene.gpu.queue.submit([enc.finish()]);
+    let converter = scene.gpu.converter(&scene.main, PixelFormat::Rgba)?;
+    let buffer = converter.readback(&scene.gpu);
+    let idx = submit_frame(scene, f, &converter, &buffer)?;
     let (tx, rx) = std::sync::mpsc::channel();
-    rb.map_async(wgpu::MapMode::Read, .., move |r| {
+    buffer.map_async(wgpu::MapMode::Read, .., move |r| {
         let _ = tx.send(r);
     });
     scene.gpu.device.poll(wgpu::PollType::Wait { submission_index: idx, timeout: None })?;
     rx.recv()
         .map_err(|_| anyhow!("the GPU never returned the frame"))?
         .map_err(|e| anyhow!("reading the frame back from the GPU failed: {e}"))?;
-    let data = rb.get_mapped_range(..)?.to_vec();
-    Ok(image::RgbaImage::from_raw(w, h, data).unwrap())
+    let data = buffer.get_mapped_range(..)?.to_vec();
+    Ok(image::RgbaImage::from_raw(scene.comp.width, scene.comp.height, data).unwrap())
 }
 
 /// Render every frame into ffmpeg's stdin (or nowhere, with no ffmpeg, to time rendering alone), keeping
 /// several frames in flight so the GPU, the copy back, and the encoder all work at once.
 fn render_video(scene: &mut Scene, mut child: Option<std::process::Child>, frames: std::ops::Range<u32>) -> Result<()> {
     const RING: usize = 4;
-    let (w, h) = (u64::from(scene.comp.width), u64::from(scene.comp.height));
-    let size = w * h * 3 / 2;
-    let conv = storage(&scene.gpu, size);
-    let slots: Vec<wgpu::Buffer> = (0..RING).map(|_| readback(&scene.gpu, size)).collect();
+    let converter = scene.gpu.converter(&scene.main, PixelFormat::Yuv420)?;
+    let slots: Vec<wgpu::Buffer> = (0..RING).map(|_| converter.readback(&scene.gpu)).collect();
 
     let mut stdin: Box<dyn Write + Send> = match child.as_mut() {
         Some(c) => Box::new(c.stdin.take().unwrap()),
@@ -408,7 +391,7 @@ fn render_video(scene: &mut Scene, mut child: Option<std::process::Child>, frame
     let drain = |scene: &Scene, pending: &mut VecDeque<(usize, Option<wgpu::SubmissionIndex>)>| -> Result<bool> {
         let (slot, idx) = pending.pop_front().unwrap();
         scene.gpu.device.poll(wgpu::PollType::Wait { submission_index: idx, timeout: None })?;
-        let mut buf = back_rx.try_recv().unwrap_or_else(|_| vec![0u8; size as usize]);
+        let mut buf = back_rx.try_recv().unwrap_or_else(|_| vec![0u8; slots[slot].size() as usize]);
         buf.copy_from_slice(&slots[slot].get_mapped_range(..)?);
         slots[slot].unmap();
         Ok(tx.send(buf).is_ok())
@@ -423,9 +406,7 @@ fn render_video(scene: &mut Scene, mut child: Option<std::process::Child>, frame
                 break;
             }
         }
-        let mut enc = record_frame(scene, f, &conv, true)?;
-        enc.copy_buffer_to_buffer(&conv, 0, &slots[slot], 0, size);
-        let idx = scene.gpu.queue.submit([enc.finish()]);
+        let idx = submit_frame(scene, f, &converter, &slots[slot])?;
         slots[slot].map_async(wgpu::MapMode::Read, .., |_| {});
         pending.push_back((slot, idx));
     }

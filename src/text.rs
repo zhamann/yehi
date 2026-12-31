@@ -63,7 +63,6 @@ pub struct TextLayout {
     pub descent: f32,
     pub line_pitch: f32,
     pub align: Align,
-    pub visible: u32,
 }
 
 /// A glyph quad for one frame, in the text layer's local coordinates.
@@ -241,12 +240,17 @@ pub fn layout(
         }
         lines.push(Line { glyphs, advance: pen, clusters: cluster });
     }
-    TextLayout { lines, ascent: m.ascent, descent: m.descent, line_pitch: size * line_height, align, visible: index }
+    TextLayout { lines, ascent: m.ascent, descent: m.descent, line_pitch: size * line_height, align }
 }
 
 impl TextLayout {
     /// The layout box (width, height) at a tracking in pixels.
-    pub fn box_size(&self, track: f32) -> (f32, f32) {
+    pub fn box_size(&self, track: f32) -> [f64; 2] {
+        let (w, h) = self.extent(track);
+        [w.into(), h.into()]
+    }
+
+    fn extent(&self, track: f32) -> (f32, f32) {
         let w = self.lines.iter().map(|l| line_width(l, track)).fold(0.0, f32::max);
         let h = self.ascent + self.descent + self.line_pitch * (self.lines.len().saturating_sub(1)) as f32;
         (w, h)
@@ -254,7 +258,7 @@ impl TextLayout {
 
     /// Glyph quads at a tracking in pixels, in layout-box coordinates.
     pub fn quads(&self, atlas: &Atlas, track: f32) -> (Vec<GlyphQuad>, f32, f32) {
-        let (bw, bh) = self.box_size(track);
+        let (bw, bh) = self.extent(track);
         let mut out = Vec::new();
         for (li, l) in self.lines.iter().enumerate() {
             let lw = line_width(l, track);
