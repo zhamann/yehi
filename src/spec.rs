@@ -419,13 +419,15 @@ impl Builder<'_> {
         }
     }
 
+    fn not_negative(&mut self, fields: &[(&str, f64)], at: &str) {
+        let negative = fields.iter().filter(|(_, value)| *value < 0.0);
+        self.errors.extend(negative.map(|(field, value)| format!("{at}.{field} must be 0 or more, got {value}")));
+    }
+
     fn audio(&mut self, a: &mut Audio, at: &str) {
         self.asset(&mut a.src, &format!("{at}.src"));
-        for (field, v) in [("trim", a.trim), ("volume", a.volume), ("fade_in", a.fade_in), ("fade_out", a.fade_out)] {
-            if v < 0.0 {
-                self.errors.push(format!("{at}.{field} must be 0 or more, got {v}"));
-            }
-        }
+        let fields = [("trim", a.trim), ("volume", a.volume), ("fade_in", a.fade_in), ("fade_out", a.fade_out)];
+        self.not_negative(&fields, at);
         if let Some(d) = a.duration.filter(|d| *d <= 0.0) {
             self.errors.push(format!("{at}.duration must be positive, got {d}"));
         }
@@ -472,10 +474,12 @@ impl Builder<'_> {
             Type::Video => {
                 let mut video: Video = read(own, at)?;
                 self.asset(&mut video.src, &format!("{at}.src"));
+                self.not_negative(&[("trim", video.trim()), ("volume", video.volume.unwrap_or(1.0))], at);
                 Kind::Video(video)
             }
             Type::Text => {
                 let text: Box<Text> = read(own, at)?;
+                self.not_negative(&[("font_size", text.font_size())], at);
                 if let Some(o) = text.oversample.filter(|o| !(0.25..=8.0).contains(o)) {
                     bail!("{at}.oversample must be from 0.25 to 8, got {o}");
                 }
@@ -705,6 +709,12 @@ mod tests {
         assert!(err(r#"{"width": 100, "height": 100, "fps": 0, "duration": 1}"#).contains("more than 0"));
         let e = layer_err(r#"{"type": "text", "text": "hi", "font": "f.ttf", "font_weight": 700}"#);
         assert!(e.contains("only when `font` is a family name"), "{e}");
+        let e = layer_err(
+            r#"{"type": "video", "src": "v.mp4", "trim": -1, "volume": -0.5}, {"type": "text", "text": "hi", "font": "Arial", "font_size": -4}"#,
+        );
+        assert!(e.contains("layers[0].trim must be 0 or more, got -1"), "{e}");
+        assert!(e.contains("layers[0].volume must be 0 or more, got -0.5"), "{e}");
+        assert!(e.contains("layers[1].font_size must be 0 or more, got -4"), "{e}");
     }
 
     #[test]

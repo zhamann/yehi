@@ -1,9 +1,12 @@
 use std::path::PathBuf;
-use std::process::Command;
+use std::process::{Command, Output};
+
+fn run(args: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_yehi")).args(args).current_dir(env!("CARGO_MANIFEST_DIR")).output().unwrap()
+}
 
 fn yehi(args: &[&str]) -> String {
-    let out =
-        Command::new(env!("CARGO_BIN_EXE_yehi")).args(args).current_dir(env!("CARGO_MANIFEST_DIR")).output().unwrap();
+    let out = run(args);
     let text = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
     assert!(out.status.success(), "yehi {args:?} failed:\n{text}");
     text
@@ -119,11 +122,7 @@ fn bad_arguments_fail_cleanly() {
         &["still", "examples/hello.json", "99", "-o", "x.png"],
         &["sheet", "examples/hello.json", "-o", "x.jpg", "--count", "0"],
     ] {
-        let out = Command::new(env!("CARGO_BIN_EXE_yehi"))
-            .args(args)
-            .current_dir(env!("CARGO_MANIFEST_DIR"))
-            .output()
-            .unwrap();
+        let out = run(args);
         let err = String::from_utf8_lossy(&out.stderr);
         assert_eq!(out.status.code(), Some(if args[0] == "sheet" { 2 } else { 1 }), "{args:?}: {err}");
         assert!(!err.contains("panicked"), "{args:?}: {err}");
@@ -258,4 +257,20 @@ fn glyphs_animate_one_by_one() {
     assert_eq!(lit(0..100, 0..100), 0, "the first glyph is transparent");
     assert!(lit(100..200, 60..95) > 100, "the second glyph is drawn");
     assert!(lit(100..200, 0..22) == 0, "and moved down");
+}
+
+#[test]
+fn text_too_big_to_draw_is_refused() {
+    let spec = tmp("big.json");
+    std::fs::copy(concat!(env!("CARGO_MANIFEST_DIR"), "/examples/fonts/Inter-Bold.ttf"), tmp("big.ttf")).unwrap();
+    std::fs::write(
+        &spec,
+        r#"{"width": 64, "height": 64, "fps": 30, "duration": 1, "layers": [
+            {"type": "text", "text": "W", "font": "big.ttf", "font_size": 1000, "oversample": 4}]}"#,
+    )
+    .unwrap();
+    let out = run(&["check", spec.to_str().unwrap()]);
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success());
+    assert!(err.contains("layers[0]: the text is too big to draw"), "{err}");
 }

@@ -139,25 +139,53 @@ impl Fonts {
 }
 
 impl Atlas {
+    fn line(
+        &mut self,
+        shaper: &mut ShapeContext,
+        font: (usize, swash::FontRef),
+        [size, oversample]: [f32; 2],
+        text: &str,
+    ) -> Result<Line> {
+        let mut shaping = shaper.builder(font.1).size(size).build();
+        shaping.add_str(text);
+        let mut clusters = Vec::new();
+        shaping.shape_with(|cluster| clusters.push(cluster.glyphs.to_vec()));
+        let characters = (0..).zip(&clusters).flat_map(|(cluster, glyphs)| glyphs.iter().map(move |g| (cluster, g)));
+        let (mut glyphs, mut advance) = (Vec::new(), 0.0);
+        for (cluster, g) in characters {
+            if let Some(glyph) = self.glyph(font, size, oversample, g.id)? {
+                glyphs.push(PlacedGlyph { glyph, x: advance + g.x, y: -g.y, cluster });
+            }
+            advance += g.advance;
+        }
+        Ok(Line { glyphs, advance, clusters: clusters.len() as u32 })
+    }
+
     /// The glyph's place in the atlas, or None when it has no pixels, like a space.
-    fn glyph(&mut self, font: (usize, swash::FontRef), size: f32, oversample: f32, id: u16) -> Option<AtlasGlyph> {
+    fn glyph(
+        &mut self,
+        font: (usize, swash::FontRef),
+        size: f32,
+        oversample: f32,
+        id: u16,
+    ) -> Result<Option<AtlasGlyph>> {
         let key = (font.0, (size * oversample).to_bits(), id);
         if let Some(&glyph) = self.glyphs.get(&key) {
-            return glyph;
+            return Ok(glyph);
         }
-        let glyph = self.rasterize(font.1, size * oversample, id).map(|glyph| {
+        let glyph = self.rasterize(font.1, size * oversample, id)?.map(|glyph| {
             let scale = 1.0 / oversample;
             AtlasGlyph { left: glyph.left * scale, top: glyph.top * scale, scale, ..glyph }
         });
         self.glyphs.insert(key, glyph);
-        glyph
+        Ok(glyph)
     }
 
-    fn rasterize(&mut self, font: swash::FontRef, size: f32, id: u16) -> Option<AtlasGlyph> {
+    fn rasterize(&mut self, font: swash::FontRef, size: f32, id: u16) -> Result<Option<AtlasGlyph>> {
         let mut scaler = self.scaler.builder(font).size(size).hint(false).build();
         let sources =
             [Source::ColorOutline(0), Source::ColorBitmap(swash::scale::StrikeWith::BestFit), Source::Outline];
-        let image = Render::new(&sources).format(Format::Alpha).render(&mut scaler, id)?;
+        let Some(image) = Render::new(&sources).format(Format::Alpha).render(&mut scaler, id) else { return Ok(None) };
         let alpha: Vec<u8> = match image.content {
             Content::Mask => image.data,
             Content::Color => image.data.chunks(4).map(|p| p[3]).collect(),
@@ -165,8 +193,15 @@ impl Atlas {
         };
         let (width, height) = (image.placement.width, image.placement.height);
         let (w, h) = (width + 2 * PAD, height + 2 * PAD);
-        if width == 0 || height == 0 || w > PAGE || h > PAGE {
-            return None;
+        if width == 0 || height == 0 {
+            return Ok(None);
+        }
+        if w > PAGE || h > PAGE {
+            let most = PAGE - 2 * PAD;
+            bail!(
+                "the text is too big to draw: a character is {width}x{height} pixels, and at most {most}x{most} fits; \
+                 lower `font_size` or `oversample`, and enlarge the layer with `scale`"
+            );
         }
         let (page, x, y) = self.reserve(w, h);
         for (row, pixels) in alpha.chunks_exact(width as usize).enumerate() {
@@ -175,7 +210,7 @@ impl Atlas {
         }
         let left = image.placement.left as f32 - PAD as f32;
         let top = image.placement.top as f32 + PAD as f32;
-        Some(AtlasGlyph { page, x, y, w, h, left, top, scale: 1.0 })
+        Ok(Some(AtlasGlyph { page, x, y, w, h, left, top, scale: 1.0 }))
     }
 
     /// Room for a glyph on the current shelf, or on a new shelf or page when it's full.
@@ -200,22 +235,8 @@ impl Typesetter {
         let font = self.fonts.get(id)?;
         let size = text.font_size() as f32;
         let oversample = text.oversample.unwrap_or(1.0) as f32;
-        let mut lines = Vec::new();
-        for line in text.content.split('\n') {
-            let mut shaping = self.shaper.builder(font).size(size).build();
-            shaping.add_str(line);
-            let (mut glyphs, mut advance, mut clusters) = (Vec::new(), 0.0, 0);
-            shaping.shape_with(|cluster| {
-                for g in cluster.glyphs {
-                    if let Some(glyph) = self.atlas.glyph((id, font), size, oversample, g.id) {
-                        glyphs.push(PlacedGlyph { glyph, x: advance + g.x, y: -g.y, cluster: clusters });
-                    }
-                    advance += g.advance;
-                }
-                clusters += 1;
-            });
-            lines.push(Line { glyphs, advance, clusters });
-        }
+        let line = |line| self.atlas.line(&mut self.shaper, (id, font), [size, oversample], line);
+        let lines = text.content.split('\n').map(line).collect::<Result<_>>()?;
         let metrics = font.metrics(&[]).scale(size);
         Ok(TextLayout {
             lines,
