@@ -136,7 +136,7 @@ impl<const N: usize> Anim<N> {
     }
 
     pub fn parse(value: &Value, scope: Scope) -> Result<Self> {
-        if let Some(keys) = value.as_array().filter(|a| !a.is_empty() && a.iter().all(|k| k.get("t").is_some())) {
+        if let Some(keys) = keyframes(value) {
             return Self::from_keyframes(keys);
         }
         let part = |v: &Value| Scalar::parse(v, scope).map(|Anim([track])| track);
@@ -159,7 +159,8 @@ impl<const N: usize> Anim<N> {
         let mut tracks = [const { Vec::new() }; N];
         let mut last = f64::NEG_INFINITY;
         for (i, item) in items.iter().enumerate() {
-            let KeyJson { t, v, ease } = KeyJson::deserialize(item).map_err(|e| anyhow!("keyframe {i}: {e}"))?;
+            let KeyJson { t, v, ease } =
+                serde_path_to_error::deserialize(item).map_err(|e| anyhow!("keyframe {i}: {e}"))?;
             if t < last {
                 bail!("keyframe {i}: times must be in order ({t} comes after {last})");
             }
@@ -178,9 +179,16 @@ impl<const N: usize> Anim<N> {
             (4, Value::String(hex)) => sized(&parse_hex(hex)?),
             (1 | 2, Value::Number(_)) => Ok([f64::deserialize(value)?; N]),
             (2, Value::Array(_)) => sized(&Vec::<f64>::deserialize(value)?),
-            _ => bail!("expected `v` as in {}, got {value}", Self::EXPECTED),
+            (1, _) => bail!("`v` must be a number, got {value}"),
+            (2, _) => bail!("`v` must be a number or [x, y], got {value}"),
+            _ => bail!("`v` must be a color like \"#ff8800\", got {value}"),
         }
     }
+}
+
+/// The keyframes, if that's what a value holds.
+pub fn keyframes(value: &Value) -> Option<&Vec<Value>> {
+    value.as_array().filter(|items| !items.is_empty() && items.iter().all(|item| item.get("t").is_some()))
 }
 
 fn sized<const N: usize>(parts: &[f64]) -> Result<[f64; N]> {

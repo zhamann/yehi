@@ -1,11 +1,12 @@
+use crate::anim::Color;
 use crate::expr::Vars;
 use crate::gpu::{Gpu, Inst, Op, READS_BACKDROP, SHADER_UNIFORM_SIZE, WHITE};
-use crate::spec::{Audio, Blend, Comp, Fit, Kind, Layer, ParamValue};
+use crate::spec::{Audio, Blend, Comp, Fit, Kind, Layer, Param, Shader, ShaderSource, Text, TextBox};
 use crate::text::{self, Atlas, Fonts, TextLayout};
 use crate::video::{self, Decoder};
 use anyhow::{Context, Result, anyhow, bail};
 use rayon::prelude::*;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 
 #[derive(Clone, Copy, Debug)]
@@ -138,13 +139,13 @@ fn mips(w: u32, h: u32, base: Vec<u8>) -> Vec<Vec<u8>> {
     out
 }
 
-fn reads_backdrop(code: &str) -> bool {
-    code.contains("backdrop(")
+fn reads_backdrop(shader: &Shader) -> bool {
+    matches!(&shader.source, ShaderSource::Code(code) if code.contains("backdrop("))
 }
 
 fn target_needs_backdrop(layers: &[Layer]) -> bool {
     layers.iter().any(|l| match &l.kind {
-        Kind::Shader(s) => reads_backdrop(&s.code),
+        Kind::Shader(s) => reads_backdrop(s),
         Kind::Group { layers, isolate: false, .. } => target_needs_backdrop(layers),
         _ => false,
     })
@@ -161,33 +162,31 @@ fn count_shaders(layers: &[Layer]) -> usize {
         .sum()
 }
 
-fn shader_source(s: &crate::spec::ShaderSpec) -> String {
-    let params = s
+fn shader_source(shader: &Shader) -> String {
+    let params: Vec<String> = shader
         .params
         .iter()
         .enumerate()
-        .map(|(k, (name, v))| {
-            let swizzle = match v {
-                ParamValue::F(_) => ".x",
-                ParamValue::V(c) if c.len() == 2 => ".xy",
-                ParamValue::V(c) if c.len() == 3 => ".xyz",
-                ParamValue::V(_) => "",
-            };
+        .map(|(k, (name, Param(parts)))| {
+            let swizzle = [".x", ".xy", ".xyz", ".xyzw"][parts.len() - 1];
             format!("    let {name} = u.p[{k}]{swizzle};\n")
         })
-        .collect::<Vec<_>>()
-        .concat();
-    let code = if s.code.contains("return") {
-        s.code.clone()
-    } else {
-        format!("    return {};", s.code.trim().trim_end_matches(';'))
+        .collect();
+    let (code, output) = match &shader.source {
+        ShaderSource::Effect(effect) => (effect.code().to_string(), "c"),
+        ShaderSource::Code(code) if code.contains("return") => (code.clone(), "vec4f(c.rgb * c.a, c.a)"),
+        ShaderSource::Code(code) => {
+            (format!("    return {};", code.trim().trim_end_matches(';')), "vec4f(c.rgb * c.a, c.a)")
+        }
     };
-    let output =
-        if s.premultiplied { "    return c * u.opacity;" } else { "    return vec4f(c.rgb * c.a, c.a) * u.opacity;" };
     include_str!("shaders/shader_layer.wgsl")
-        .replace("//PARAMS", &params)
+        .replace("//PARAMS", &params.concat())
         .replace("//CODE", &code)
-        .replace("//OUTPUT", output)
+        .replace("//OUTPUT", &format!("    return {output} * u.opacity;"))
+}
+
+fn color(color: Option<&Color>, vars: &Vars) -> [f64; 4] {
+    color.map_or([1.0; 4], |c| c.eval(vars))
 }
 
 fn const_size(v: Option<&crate::anim::Pair>, default: [f64; 2], what: &str) -> Result<[f64; 2]> {
@@ -201,10 +200,10 @@ impl<'a> Scene<'a> {
     pub fn load(comp: &'a Comp, mut gpu: Gpu) -> Result<Scene<'a>> {
         fn collect(layers: &[Layer], out: &mut Vec<PathBuf>) {
             for l in layers {
-                if let Kind::Image { src, .. } = &l.kind {
-                    out.push(src.clone());
+                if let Kind::Image(image) = &l.kind {
+                    out.push(image.src.clone());
                 }
-                if let Some(m) = &l.mask {
+                if let Some(m) = &l.common.mask {
                     out.push(m.src.clone());
                 }
                 if let Kind::Group { layers, .. } = &l.kind {
@@ -287,53 +286,56 @@ impl<'a> Scene<'a> {
 
     fn load_layer(&mut self, l: &Layer, parent: [f64; 2], target: usize, win: Window, ld: &mut Loader) -> Result<()> {
         let win = win.child(l);
-        if let Some(m) = &l.mask {
+        if let Some(m) = &l.common.mask {
             let (tex, _, _) = ld.images[&m.src];
             self.masks.insert(m.src.clone(), tex);
         }
         let res = match &l.kind {
-            Kind::Image { src, .. } => {
-                let (tex, w, h) = ld.images[src];
+            Kind::Image(image) => {
+                let (tex, w, h) = ld.images[&image.src];
                 Res::Image { tex, w: f64::from(w), h: f64::from(h) }
             }
-            Kind::Video { src, trim, looped, volume, muted, .. } => {
+            Kind::Video(v) => {
+                let (src, trim, looped) = (&v.src, v.trim.unwrap_or(0.0), v.r#loop.unwrap_or(false));
+                let volume = if v.muted.unwrap_or(false) { 0.0 } else { v.volume.unwrap_or(1.0) };
                 let info = video::probe(src)?;
                 let (w, h) = (info.width.min(self.gpu.max_texture), info.height.min(self.gpu.max_texture));
                 let tex = self.gpu.texture_rgba8(w, h, &[vec![0; (w * h * 4) as usize]], "video");
-                let dec = Decoder::new(src.clone(), *trim, self.comp.fps, w, h, *looped, &info);
+                let dec = Decoder::new(src.clone(), trim, self.comp.fps, w, h, looped, &info);
                 self.decoders.push(dec);
                 let parent_clip_delay = (win.from - win.offset).max(0.0);
                 let trim = trim + parent_clip_delay;
                 let mut play = win.to - win.from;
-                if !*looped {
+                if !looped {
                     play = play.min(info.duration - trim);
                 }
-                if info.has_audio && !*muted && *volume > 0.0 && play > 0.0 {
+                if info.has_audio && volume > 0.0 && play > 0.0 {
                     self.video_audio.push(Audio {
                         src: src.clone(),
                         start: win.from,
                         trim,
                         duration: Some(play),
-                        volume: *volume,
+                        volume,
                         fade_in: 0.0,
                         fade_out: 0.0,
-                        looped: *looped,
+                        looped,
                     });
                 }
                 Res::Video { tex, w: f64::from(w), h: f64::from(h), dec: self.decoders.len() - 1 }
             }
-            Kind::Text(t) => {
-                let font = ld.fonts.load(&t.font)?;
+            Kind::Text { font, text: t } => {
+                let font_size = t.font_size.unwrap_or(48.0);
+                let font = ld.fonts.load(font)?;
                 let layout = text::layout(
                     ld.fonts,
                     &mut self.atlas,
                     ld.shaper,
                     font,
-                    &t.text,
-                    t.font_size as f32,
-                    t.line_height as f32,
-                    t.align,
-                    t.oversample as f32,
+                    &t.content,
+                    font_size as f32,
+                    t.line_height.unwrap_or(1.2) as f32,
+                    t.align.unwrap_or_default(),
+                    t.oversample.unwrap_or(1.0) as f32,
                 );
                 let fit = match t.max_width {
                     None => 1.0,
@@ -342,7 +344,7 @@ impl<'a> Scene<'a> {
                             .tracking
                             .as_ref()
                             .map_or(0.0, |a| a.value(&Vars { t: l.duration, dur: l.duration, ..Default::default() }));
-                        let (w, _) = layout.box_size((track * t.font_size) as f32);
+                        let (w, _) = layout.box_size((track * font_size) as f32);
                         if f64::from(w) > mw { mw / f64::from(w) } else { 1.0 }
                     }
                 };
@@ -366,7 +368,7 @@ impl<'a> Scene<'a> {
                     Res::None
                 }
             }
-            Kind::Rect { .. } | Kind::Ellipse { .. } => Res::None,
+            Kind::Rect(_) | Kind::Ellipse(_) => Res::None,
         };
         self.res.insert(l.id, res);
         Ok(())
@@ -424,29 +426,21 @@ impl<'a> Scene<'a> {
         text_track: f64,
         size: [f64; 2],
     ) -> (Option<Vec<text::GlyphQuad>>, [f64; 2], [f64; 2]) {
-        let (Kind::Text(ts), Res::Text { layout, .. }) = (&layer.kind, res) else {
+        let (Kind::Text { text: ts, .. }, Res::Text { layout, .. }) = (&layer.kind, res) else {
             return (None, [0.0, 0.0], size);
         };
         let (quads, _, _) = layout.quads(&self.atlas, text_track as f32);
-        if ts.ink_box && !quads.is_empty() {
+        if ts.r#box == Some(TextBox::Ink) && !quads.is_empty() {
             let (origin, ink_size) = ink_bounds(&quads);
             return (Some(quads), origin, ink_size);
         }
         (Some(quads), [0.0, 0.0], size)
     }
 
-    fn push_text(
-        &self,
-        ts: &crate::spec::TextSpec,
-        run: GlyphRun,
-        quad: &Quad,
-        vars: &Vars,
-        out: &mut Frame,
-        ops: &mut Vec<Op>,
-    ) {
+    fn push_text(&self, ts: &Text, run: GlyphRun, quad: &Quad, vars: &Vars, out: &mut Frame, ops: &mut Vec<Op>) {
         let GlyphRun { quads, visible, ink_origin } = run;
         let (aff, opacity) = (quad.aff, quad.opacity);
-        let col = ts.color.eval(vars);
+        let col = color(ts.color.as_ref(), vars);
         let n = f64::from(visible);
         for g in quads {
             let a = self.atlas.glyphs[g.atlas];
@@ -500,11 +494,11 @@ impl<'a> Scene<'a> {
             i: 0.0,
             n: 0.0,
         };
-        let opacity = ctx.opacity * layer.opacity.as_ref().map_or(1.0, |a| a.value(&vars)).clamp(0.0, 1.0);
+        let opacity = ctx.opacity * layer.common.opacity.as_ref().map_or(1.0, |a| a.value(&vars)).clamp(0.0, 1.0);
         if opacity <= 0.0 && !matches!(layer.kind, Kind::Shader(_)) {
             return Ok(());
         }
-        let blend = layer.blend.unwrap_or(ctx.blend);
+        let blend = layer.common.blend.unwrap_or(ctx.blend);
         let clip = layer_clip(layer, ctx, &vars);
 
         let res = self.res.get(&layer.id).ok_or_else(|| anyhow!("{}: not loaded", layer.path))?;
@@ -514,34 +508,35 @@ impl<'a> Scene<'a> {
 
         let aff = ctx.aff.then(local_transform(layer, &vars, ctx.box_size, size, extra_scale));
 
-        let reveal = layer.reveal.as_ref().map(|r| reveal_params(r, size, &aff, &vars));
-        let mask = layer.mask.as_ref().map(|m| {
+        let reveal = layer.common.reveal.as_ref().map(|r| reveal_params(r, size, &aff, &vars));
+        let mask = layer.common.mask.as_ref().map(|m| {
             let rect = m.rect.unwrap_or([0.0, 0.0, size[0], size[1]]);
-            (self.masks[&m.src], m.mode as u32 as f32, rect)
+            (self.masks[&m.src], m.mode.unwrap_or_default() as u32 as f32, rect)
         });
         let quad = Quad { aff, opacity, blend, clip, reveal, mask };
 
         match (&layer.kind, res) {
-            (Kind::Image { fit, tint, .. }, Res::Image { tex, w, h }) => {
-                let tint = tint.as_ref().map_or([1.0; 4], |c| c.eval(&vars));
-                push_fitted(out, ops, &quad, *tex, *fit, size, *w, *h, tint);
+            (Kind::Image(image), Res::Image { tex, w, h }) => {
+                let tint = color(image.tint.as_ref(), &vars);
+                push_fitted(out, ops, &quad, *tex, image.fit.unwrap_or_default(), size, *w, *h, tint);
             }
-            (Kind::Video { fit, tint, .. }, Res::Video { tex, w, h, dec }) => {
-                let tint = tint.as_ref().map_or([1.0; 4], |c| c.eval(&vars));
+            (Kind::Video(video), Res::Video { tex, w, h, dec }) => {
+                let tint = color(video.tint.as_ref(), &vars);
                 let (decoder, tex, width, height) = (*dec, *tex, *w, *h);
                 self.upload_video_frame(decoder, tex, t)?;
-                push_fitted(out, ops, &quad, tex, *fit, size, width, height, tint);
+                push_fitted(out, ops, &quad, tex, video.fit.unwrap_or_default(), size, width, height, tint);
             }
-            (Kind::Text(ts), Res::Text { layout, .. }) => {
+            (Kind::Text { text: ts, .. }, Res::Text { layout, .. }) => {
                 let run = GlyphRun { quads: glyph_quads.unwrap(), visible: layout.visible, ink_origin };
                 self.push_text(ts, run, &quad, &vars, out, ops);
             }
-            (Kind::Rect { color, .. } | Kind::Ellipse { color, .. }, _) => {
-                let (shape, corner) = match &layer.kind {
-                    Kind::Rect { radius, .. } => (2, radius.as_ref().map_or(0.0, |r| r.value(&vars))),
-                    _ => (3, 0.0),
+            (Kind::Rect(_) | Kind::Ellipse(_), _) => {
+                let (shape, corner, fill) = match &layer.kind {
+                    Kind::Rect(r) => (2, r.radius.as_ref().map_or(0.0, |r| r.value(&vars)), r.color.as_ref()),
+                    Kind::Ellipse(e) => (3, 0.0, e.color.as_ref()),
+                    _ => unreachable!(),
                 };
-                let color = premul(color.eval(&vars), opacity);
+                let color = premul(color(fill, &vars), opacity);
                 let uv = [0.0, 0.0, 1.0, 1.0];
                 quad.push(
                     out,
@@ -562,7 +557,7 @@ impl<'a> Scene<'a> {
                 out.uniforms.resize(off + self.uni_stride, 0);
                 let u = shader_uniforms(&quad, size, ctx.res, &vars, &s.params);
                 out.uniforms[off..off + SHADER_UNIFORM_SIZE as usize].copy_from_slice(bytemuck::cast_slice(&u));
-                let flag = if reads_backdrop(&s.code) { READS_BACKDROP } else { 0 };
+                let flag = if reads_backdrop(s) { READS_BACKDROP } else { 0 };
                 ops.push(Op::Shader { prog: *prog, blend, uoff: off as u32 | flag });
             }
             (Kind::Group { layers, .. }, Res::Isolated { target, w, h }) => {
@@ -696,10 +691,10 @@ impl Quad {
 }
 
 fn local_transform(layer: &Layer, vars: &Vars, parent: [f64; 2], size: [f64; 2], extra_scale: f64) -> Aff {
-    let anchor = layer.anchor.as_ref().map_or([0.5, 0.5], |a| a.eval(vars));
-    let pos = layer.position.as_ref().map_or([parent[0] / 2.0, parent[1] / 2.0], |p| p.eval(vars));
-    let sc = layer.scale.as_ref().map_or([1.0, 1.0], |s| s.eval(vars));
-    let rot = layer.rotation.as_ref().map_or(0.0, |r| r.value(vars));
+    let anchor = layer.common.anchor.as_ref().map_or([0.5, 0.5], |a| a.eval(vars));
+    let pos = layer.common.position.as_ref().map_or([parent[0] / 2.0, parent[1] / 2.0], |p| p.eval(vars));
+    let sc = layer.common.scale.as_ref().map_or([1.0, 1.0], |s| s.eval(vars));
+    let rot = layer.common.rotation.as_ref().map_or(0.0, |r| r.value(vars));
     Aff::translate(pos[0], pos[1])
         .then(Aff::rotate(rot))
         .then(Aff::scale(sc[0] * extra_scale, sc[1] * extra_scale))
@@ -707,7 +702,7 @@ fn local_transform(layer: &Layer, vars: &Vars, parent: [f64; 2], size: [f64; 2],
 }
 
 fn layer_clip(layer: &Layer, ctx: &Ctx, vars: &Vars) -> Option<Clip> {
-    match &layer.clip {
+    match &layer.common.clip {
         Some(c) => ctx
             .aff
             .inverse()
@@ -726,16 +721,16 @@ fn layer_box(layer: &Layer, res: &Res, vars: &Vars, parent: [f64; 2]) -> Result<
     let mut extra_scale = 1.0;
     let mut text_track = 0.0;
     let size: [f64; 2] = match (&layer.kind, res) {
-        (Kind::Image { size, .. }, Res::Image { w, h, .. }) | (Kind::Video { size, .. }, Res::Video { w, h, .. }) => {
-            size.as_ref().map_or([*w, *h], |s| s.eval(vars))
-        }
-        (Kind::Text(ts), Res::Text { layout, fit }) => {
+        (Kind::Image(image), Res::Image { w, h, .. }) => image.size.as_ref().map_or([*w, *h], |s| s.eval(vars)),
+        (Kind::Video(video), Res::Video { w, h, .. }) => video.size.as_ref().map_or([*w, *h], |s| s.eval(vars)),
+        (Kind::Text { text: ts, .. }, Res::Text { layout, fit }) => {
             extra_scale = *fit;
-            text_track = ts.tracking.as_ref().map_or(0.0, |a| a.value(vars)) * ts.font_size;
+            text_track = ts.tracking.as_ref().map_or(0.0, |a| a.value(vars)) * ts.font_size.unwrap_or(48.0);
             let (bw, bh) = layout.box_size(text_track as f32);
             [f64::from(bw), f64::from(bh)]
         }
-        (Kind::Rect { size, .. } | Kind::Ellipse { size, .. }, _) => size.eval(vars),
+        (Kind::Rect(r), _) => r.size.eval(vars),
+        (Kind::Ellipse(e), _) => e.size.eval(vars),
         (Kind::Shader(s), _) => s.size.as_ref().map_or(parent, |s| s.eval(vars)),
         (Kind::Group { .. }, Res::Isolated { w, h, .. }) => [*w, *h],
         (Kind::Group { size, .. }, _) => size.as_ref().map_or(parent, |s| s.eval(vars)),
@@ -753,12 +748,12 @@ fn ink_bounds(quads: &[text::GlyphQuad]) -> ([f64; 2], [f64; 2]) {
 }
 
 fn reveal_params(reveal: &crate::spec::Reveal, size: [f64; 2], aff: &Aff, vars: &Vars) -> [f32; 4] {
-    let (sin, cos) = reveal.angle.to_radians().sin_cos();
+    let (sin, cos) = reveal.angle.unwrap_or(0.0).to_radians().sin_cos();
     let proj = [0.0, size[0] * cos, size[1] * sin, size[0] * cos + size[1] * sin];
     let pmin = proj.iter().copied().fold(f64::MAX, f64::min);
     let pmax = proj.iter().copied().fold(f64::MIN, f64::max);
     let pixel = 1.0 / aff.det().abs().sqrt().max(1e-9);
-    let soft = reveal.softness.max(pixel);
+    let soft = reveal.softness.unwrap_or(0.0).max(pixel);
     let progress = reveal.progress.value(vars).clamp(0.0, 1.0);
     [cos as f32, sin as f32, (pmin + progress * (pmax - pmin + soft)) as f32, soft as f32]
 }
@@ -774,7 +769,7 @@ fn shader_uniforms(
     size: [f64; 2],
     res: [f64; 2],
     vars: &Vars,
-    params: &[(String, ParamValue)],
+    params: &BTreeMap<String, Param>,
 ) -> [f32; (SHADER_UNIFORM_SIZE / 4) as usize] {
     let aff = quad.aff;
     let mut u = [0f32; (SHADER_UNIFORM_SIZE / 4) as usize];
@@ -802,15 +797,9 @@ fn shader_uniforms(
         0.0,
         0.0,
     ]);
-    for (k, (_, p)) in params.iter().enumerate() {
-        let base = 20 + k * 4;
-        match p {
-            ParamValue::F(a) => u[base] = a.value(vars) as f32,
-            ParamValue::V(c) => {
-                for (j, a) in c.iter().enumerate() {
-                    u[base + j] = a.value(vars) as f32;
-                }
-            }
+    for (slot, Param(parts)) in u[20..].as_chunks_mut::<4>().0.iter_mut().zip(params.values()) {
+        for (x, part) in slot.iter_mut().zip(parts) {
+            *x = part.value(vars) as f32;
         }
     }
     u
@@ -853,7 +842,7 @@ mod tests {
 
     #[test]
     fn built_in_effects_compile() {
-        for name in crate::effects::NAMES {
+        for name in ["vignette", "grain", "linear_gradient", "radial_gradient"] {
             let spec = format!(
                 r#"{{"width": 64, "height": 64, "fps": 30, "duration": 1, "layers": [{{"type": "shader", "effect": "{name}"}}]}}"#
             );
