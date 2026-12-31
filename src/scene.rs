@@ -4,7 +4,7 @@ use crate::gpu::{Backdrop, Draw, Gpu, Inst, Op, Program, Target, Texture, Unifor
 use crate::spec::{
     self, Audio, Blend, Common, Comp, Fit, Glyphs, Kind, Layer, Param, Reveal, Shader, ShaderSource, Text, TextBox,
 };
-use crate::text::{self, Atlas, Fonts, GlyphQuad, TextLayout};
+use crate::text::{self, GlyphQuad, TextLayout, Typesetter};
 use crate::video::{self, Decoder};
 use anyhow::{Context, Result};
 use rayon::prelude::*;
@@ -139,7 +139,6 @@ pub struct Scene<'a> {
     /// Audio from video layers, placed on the composition's timeline.
     pub video_audio: Vec<Audio>,
     nodes: Vec<Node<'a>>,
-    atlas: Atlas,
     pages: Vec<Texture>,
 }
 
@@ -260,15 +259,8 @@ impl<'a> Scene<'a> {
             textures.insert(path, (texture, [f64::from(size.0), f64::from(size.1)]));
         }
         let main = gpu.target(comp.width, comp.height, backdrop_for(&comp.layers))?;
-        let mut loader = Loader {
-            gpu: &gpu,
-            fps: comp.fps,
-            images: textures,
-            fonts: Fonts::new(),
-            shaper: swash::shape::ShapeContext::new(),
-            atlas: Atlas::new(),
-            audio: Vec::new(),
-        };
+        let mut loader =
+            Loader { gpu: &gpu, fps: comp.fps, images: textures, typesetter: Typesetter::default(), audio: Vec::new() };
         let place = Place {
             size: [f64::from(comp.width), f64::from(comp.height)],
             target: &main,
@@ -276,12 +268,10 @@ impl<'a> Scene<'a> {
             window: Window { offset: 0.0, from: 0.0, to: comp.duration },
         };
         let nodes = loader.nodes(&comp.layers, &place)?;
-        let Loader { atlas, audio: video_audio, .. } = loader;
-        let page = |pixels: &Vec<u8>| {
-            gpu.image("glyphs", TextureFormat::R8Unorm, (text::PAGE, text::PAGE), std::slice::from_ref(pixels))
-        };
-        let pages = atlas.pages.iter().map(page).collect();
-        Ok(Scene { comp, gpu, main, video_audio, nodes, atlas, pages })
+        let Loader { typesetter, audio: video_audio, .. } = loader;
+        let page = |pixels| gpu.image("glyphs", TextureFormat::R8Unorm, (text::PAGE, text::PAGE), &[pixels]);
+        let pages = typesetter.into_pages().into_iter().map(page).collect();
+        Ok(Scene { comp, gpu, main, video_audio, nodes, pages })
     }
 
     /// Evaluate a frame. Video frames and shader uniforms are uploaded here.
@@ -289,7 +279,6 @@ impl<'a> Scene<'a> {
         let time = f64::from(frame) / self.comp.fps;
         let mut painter = Painter {
             gpu: &self.gpu,
-            atlas: &self.atlas,
             pages: &self.pages,
             fps: self.comp.fps,
             frame: Vars { time, frame: f64::from(frame), ..Vars::default() },
@@ -329,9 +318,7 @@ struct Loader<'a, 'g> {
     gpu: &'g Gpu,
     fps: f64,
     images: HashMap<&'a Path, (Texture, [f64; 2])>,
-    fonts: Fonts,
-    shaper: swash::shape::ShapeContext,
-    atlas: Atlas,
+    typesetter: Typesetter,
     audio: Vec<Audio>,
 }
 
@@ -385,12 +372,9 @@ impl<'a> Loader<'a, '_> {
     fn video(&mut self, video: &'a spec::Video, window: Window) -> Result<Picture<'a>> {
         let info = video::probe(&video.src)?;
         let (w, h) = (info.width.min(self.gpu.max_texture), info.height.min(self.gpu.max_texture));
-        let looped = video.r#loop.unwrap_or(false);
-        let trim = video.trim.unwrap_or(0.0);
-        let decoder = Decoder::new(video.src.clone(), trim, self.fps, w, h, looped, &info);
-        let volume = if video.muted.unwrap_or(false) { 0.0 } else { video.volume.unwrap_or(1.0) };
+        let (looped, volume) = (video.looped(), video.volume());
         let hidden_by_parent = (window.from - window.offset).max(0.0);
-        let trim = trim + hidden_by_parent;
+        let trim = video.trim() + hidden_by_parent;
         let visible = window.to - window.from;
         let duration = if looped { visible } else { visible.min(info.duration - trim) };
         if info.has_audio && volume > 0.0 && duration > 0.0 {
@@ -412,23 +396,12 @@ impl<'a> Loader<'a, '_> {
             size: video.size.as_ref(),
             fit: video.fit.unwrap_or_default(),
             tint: video.tint.as_ref(),
-            video: Some(decoder),
+            video: Some(Decoder::new(video, info, (w, h), self.fps)),
         })
     }
 
     fn text(&mut self, font: &spec::FontRef, text: &'a Text, duration: f64) -> Result<Content<'a>> {
-        let font = self.fonts.load(font)?;
-        let layout = text::layout(
-            &self.fonts,
-            &mut self.atlas,
-            &mut self.shaper,
-            font,
-            &text.content,
-            text.font_size() as f32,
-            text.line_height.unwrap_or(1.2) as f32,
-            text.align.unwrap_or_default(),
-            text.oversample.unwrap_or(1.0) as f32,
-        );
+        let layout = self.typesetter.layout(font, text)?;
         let at_end = Vars { t: duration, dur: duration, ..Default::default() };
         let [width, _] = layout.box_size(tracking(text, &at_end));
         let shrink = text.max_width.filter(|max| width > *max).map_or(1.0, |max| max / width);
@@ -494,7 +467,6 @@ const WHOLE: [f32; 4] = [0.0, 0.0, 1.0, 1.0];
 
 struct Painter<'s> {
     gpu: &'s Gpu,
-    atlas: &'s Atlas,
     pages: &'s [Texture],
     fps: f64,
     frame: Vars,
@@ -534,7 +506,7 @@ impl Painter<'_> {
                 self.picture(picture, size, &brush(size, 1.0))?;
             }
             Content::Text { text, layout, shrink } => {
-                let (quads, ..) = layout.quads(self.atlas, tracking(text, vars));
+                let quads = layout.quads(tracking(text, vars));
                 let (origin, size) = match text.r#box.unwrap_or_default() {
                     TextBox::Ink if !quads.is_empty() => ink_bounds(&quads),
                     TextBox::Ink | TextBox::Layout => ([0.0, 0.0], layout.box_size(tracking(text, vars))),
@@ -595,17 +567,17 @@ impl Painter<'_> {
 
     fn text(&mut self, text: &Text, quads: &[GlyphQuad], origin: [f64; 2], brush: &Brush) {
         let fill = color(text.color.as_ref(), &brush.vars);
-        for quad in quads {
+        for (i, quad) in quads.iter().enumerate() {
             let rect = [f64::from(quad.x) - origin[0], f64::from(quad.y) - origin[1], quad.w.into(), quad.h.into()];
-            let vars = Vars { i: f64::from(quad.index), n: quads.len() as f64, ..brush.vars };
+            let vars = Vars { i: i as f64, n: quads.len() as f64, ..brush.vars };
             let (aff, opacity) = glyph_motion(text.glyphs.as_ref(), rect, &vars);
             if opacity <= 0.0 {
                 continue;
             }
-            let glyph = self.atlas.glyphs[quad.atlas];
+            let glyph = quad.glyph;
             let uv = [glyph.x, glyph.y, glyph.x + glyph.w, glyph.y + glyph.h].map(|x| x as f32 / text::PAGE as f32);
             let color = premultiplied(fill, brush.opacity * opacity);
-            let texture = &self.pages[glyph.page as usize];
+            let texture = &self.pages[glyph.page];
             self.quad(brush, brush.aff.then(aff), &Fill { shape: Shape::Glyph, texture, rect, uv, color });
         }
     }
