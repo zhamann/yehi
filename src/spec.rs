@@ -218,10 +218,25 @@ pub struct Video {
     pub size: Option<Pair>,
     pub fit: Option<Fit>,
     pub tint: Option<Color>,
-    pub trim: Option<f64>,
-    pub r#loop: Option<bool>,
-    pub volume: Option<f64>,
-    pub muted: Option<bool>,
+    trim: Option<f64>,
+    r#loop: Option<bool>,
+    volume: Option<f64>,
+    muted: Option<bool>,
+}
+
+impl Video {
+    pub fn trim(&self) -> f64 {
+        self.trim.unwrap_or(0.0)
+    }
+
+    pub fn looped(&self) -> bool {
+        self.r#loop.unwrap_or(false)
+    }
+
+    /// How loud its sound plays: 0 when muted.
+    pub fn volume(&self) -> f64 {
+        if self.muted.unwrap_or(false) { 0.0 } else { self.volume.unwrap_or(1.0) }
+    }
 }
 
 #[derive(Deserialize)]
