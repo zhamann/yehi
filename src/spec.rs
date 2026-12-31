@@ -148,7 +148,6 @@ pub struct Glyphs {
 }
 
 pub struct Layer {
-    pub id: usize,
     pub path: String,
     pub start: f64,
     pub duration: f64,
@@ -233,7 +232,7 @@ pub struct Text {
     font: String,
     font_weight: Option<u16>,
     font_style: Option<FontStyle>,
-    pub font_size: Option<f64>,
+    font_size: Option<f64>,
     pub color: Option<Color>,
     pub tracking: Option<Scalar>,
     pub line_height: Option<f64>,
@@ -242,6 +241,12 @@ pub struct Text {
     pub r#box: Option<TextBox>,
     pub glyphs: Option<Glyphs>,
     pub oversample: Option<f64>,
+}
+
+impl Text {
+    pub fn font_size(&self) -> f64 {
+        self.font_size.unwrap_or(48.0)
+    }
 }
 
 #[derive(Deserialize)]
@@ -325,7 +330,7 @@ pub fn parse(text: &str, dir: &Path) -> Result<Comp> {
         bail!("loudness must be between -70 and -5 LUFS (social platforms target about -14), got {l}");
     }
     let background = comp.background.as_deref().map(parse_hex).transpose().map_err(|e| anyhow!("background: {e}"))?;
-    let mut builder = Builder { dir, next_id: 0, errors: Vec::new() };
+    let mut builder = Builder { dir, errors: Vec::new() };
     let layers = builder.layers(&comp.layers, "layers", comp.duration);
     for (i, audio) in comp.audio.iter_mut().enumerate() {
         builder.audio(audio, &format!("audio[{i}]"));
@@ -377,7 +382,6 @@ fn read<'a, T: Deserialize<'a>>(fields: Fields<'a>, at: &str) -> Result<T> {
 
 struct Builder<'a> {
     dir: &'a Path,
-    next_id: usize,
     errors: Vec<String>,
 }
 
@@ -429,9 +433,7 @@ impl Builder<'_> {
         }
         let kind = self.kind(&common, own, at, duration)?;
         let path = common.name.as_ref().map_or(at.to_string(), |name| format!("{at} ({name})"));
-        let id = self.next_id;
-        self.next_id += 1;
-        Ok(Layer { id, path, start, duration, common, kind })
+        Ok(Layer { path, start, duration, common, kind })
     }
 
     fn kind(&mut self, common: &Common, own: Fields, at: &str, duration: f64) -> Result<Kind> {

@@ -1,14 +1,15 @@
 use crate::spec::Blend;
 use anyhow::{Result, anyhow, bail};
 use bytemuck::{Pod, Zeroable};
-use std::collections::HashMap;
+use std::ops::Range;
+use std::rc::Rc;
 use std::sync::Arc;
-use wgpu::util::DeviceExt;
+use wgpu::{BindingResource, BindingType, BufferUsages, TextureUsages};
 
-pub const TARGET: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
+const TARGET: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
 
 #[repr(C)]
-#[derive(Clone, Copy, Pod, Zeroable, Default, Debug)]
+#[derive(Clone, Copy, Default, Pod, Zeroable)]
 pub struct Inst {
     pub m: [f32; 4],
     pub t_size: [f32; 4],
@@ -22,31 +23,49 @@ pub struct Inst {
     pub params: [f32; 4],
 }
 
-/// One step of a frame.
-pub enum Op {
-    Draw { blend: Blend, tex: usize, mask: usize, first: u32, count: u32 },
-    Shader { prog: usize, blend: Blend, uoff: u32 },
-    Isolate { target: usize, ops: Vec<Op> },
+/// A texture and the bind group that draws it. Clones share the pixels.
+#[derive(Clone)]
+pub struct Texture {
+    pixels: wgpu::Texture,
+    view: wgpu::TextureView,
+    bind: wgpu::BindGroup,
 }
 
-pub struct Tex {
-    pub texture: wgpu::Texture,
-    pub view: wgpu::TextureView,
-    pub bind: wgpu::BindGroup,
-    pub w: u32,
-    pub h: u32,
+impl PartialEq for Texture {
+    fn eq(&self, other: &Texture) -> bool {
+        self.bind == other.bind
+    }
 }
 
 /// A render target: the composition, or an isolated group's own layer.
+#[derive(Clone)]
 pub struct Target {
-    pub tex: usize,
-    pub globals: wgpu::BindGroup,
-    pub backdrop: Option<usize>,
+    pub texture: Texture,
+    /// What shaders read as what's below them, when any do.
+    pub backdrop: Option<Texture>,
+    globals: wgpu::BindGroup,
 }
 
-pub struct ShaderProg {
-    pipelines: HashMap<Blend, Vec<wgpu::RenderPipeline>>,
+/// A shader layer compiled for the blend it draws with.
+pub struct Program {
+    pipelines: Vec<wgpu::RenderPipeline>,
     bind: wgpu::BindGroup,
+    uniforms: wgpu::Buffer,
+}
+
+/// One shader layer's uniforms (must match `U` in `shader_layer.wgsl`).
+pub type Uniforms = [f32; 20 + 16 * 4];
+
+/// One step of drawing into a target.
+pub enum Op {
+    Pass(Vec<Draw>),
+    CopyTo(Texture),
+    Isolate { target: Target, ops: Vec<Op> },
+}
+
+pub enum Draw {
+    Quads { blend: Blend, texture: Texture, mask: Texture, instances: Range<u32> },
+    Shader(Rc<Program>),
 }
 
 pub struct Gpu {
@@ -54,24 +73,99 @@ pub struct Gpu {
     pub queue: wgpu::Queue,
     pub info: wgpu::AdapterInfo,
     pub max_texture: u32,
-    sampler: wgpu::Sampler,
-    globals_layout: wgpu::BindGroupLayout,
-    tex_layout: wgpu::BindGroupLayout,
-    shader_layout: wgpu::BindGroupLayout,
-    convert_layout: wgpu::BindGroupLayout,
-    composite: HashMap<Blend, Vec<wgpu::RenderPipeline>>,
-    yuv: wgpu::ComputePipeline,
-    rgba: wgpu::ComputePipeline,
-    pub textures: Vec<Tex>,
-    pub targets: Vec<Target>,
-    pub progs: Vec<ShaderProg>,
-    inst_buf: wgpu::Buffer,
-    uni_buf: wgpu::Buffer,
-    pub uni_align: u32,
-    shader_module_layout: wgpu::PipelineLayout,
+    pub white: Texture,
+    kit: Kit,
+    composite: [Vec<wgpu::RenderPipeline>; 4],
+    instances: wgpu::Buffer,
 }
 
-pub const WHITE: usize = 0;
+/// The layouts and sampler that textures, targets and programs are built with.
+struct Kit {
+    sampler: wgpu::Sampler,
+    globals: wgpu::BindGroupLayout,
+    texture: wgpu::BindGroupLayout,
+    shader: wgpu::BindGroupLayout,
+}
+
+impl Kit {
+    fn new(device: &wgpu::Device) -> Kit {
+        let layout = |label, types: &[BindingType]| {
+            let visibility = wgpu::ShaderStages::VERTEX_FRAGMENT;
+            let entry = |(ty, binding): (&BindingType, u32)| wgpu::BindGroupLayoutEntry {
+                binding,
+                visibility,
+                ty: *ty,
+                count: None,
+            };
+            let entries: Vec<_> = types.iter().zip(0..).map(entry).collect();
+            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor { label: Some(label), entries: &entries })
+        };
+        let texture = BindingType::Texture {
+            sample_type: wgpu::TextureSampleType::Float { filterable: true },
+            view_dimension: wgpu::TextureViewDimension::D2,
+            multisampled: false,
+        };
+        let uniform = BindingType::Buffer {
+            ty: wgpu::BufferBindingType::Uniform,
+            has_dynamic_offset: false,
+            min_binding_size: None,
+        };
+        let sampler = BindingType::Sampler(wgpu::SamplerBindingType::Filtering);
+        Kit {
+            sampler: device.create_sampler(&wgpu::SamplerDescriptor {
+                label: Some("linear"),
+                mag_filter: wgpu::FilterMode::Linear,
+                min_filter: wgpu::FilterMode::Linear,
+                mipmap_filter: wgpu::MipmapFilterMode::Linear,
+                ..Default::default()
+            }),
+            globals: layout("globals", &[uniform, sampler]),
+            texture: layout("texture", &[texture]),
+            shader: layout("shader layer", &[uniform, texture, sampler]),
+        }
+    }
+
+    fn texture(
+        &self,
+        device: &wgpu::Device,
+        label: &str,
+        format: wgpu::TextureFormat,
+        (size, levels): (wgpu::Extent3d, u32),
+    ) -> Texture {
+        let drawn_into = TextureUsages::RENDER_ATTACHMENT | TextureUsages::COPY_SRC;
+        let texture = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some(label),
+            size,
+            mip_level_count: levels,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format,
+            usage: TextureUsages::TEXTURE_BINDING
+                | TextureUsages::COPY_DST
+                | if format == TARGET { drawn_into } else { TextureUsages::empty() },
+            view_formats: &[],
+            texture_binding_view_dimension: None,
+        });
+        let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+        let bind = bind_group(device, &self.texture, &[BindingResource::TextureView(&view)]);
+        Texture { pixels: texture, view, bind }
+    }
+}
+
+fn bind_group(device: &wgpu::Device, layout: &wgpu::BindGroupLayout, resources: &[BindingResource]) -> wgpu::BindGroup {
+    let entries: Vec<_> = resources
+        .iter()
+        .zip(0..)
+        .map(|(resource, binding)| wgpu::BindGroupEntry { binding, resource: resource.clone() })
+        .collect();
+    device.create_bind_group(&wgpu::BindGroupDescriptor { label: None, layout, entries: &entries })
+}
+
+fn extent(width: u32, height: u32) -> wgpu::Extent3d {
+    wgpu::Extent3d { width, height, depth_or_array_layers: 1 }
+}
+
+const BLENDS: [Blend; 4] = [Blend::Normal, Blend::Add, Blend::Multiply, Blend::Screen];
 
 fn blend_states(b: Blend) -> Vec<wgpu::BlendState> {
     use wgpu::{BlendComponent as C, BlendFactor as F, BlendOperation as O};
@@ -90,8 +184,6 @@ fn blend_states(b: Blend) -> Vec<wgpu::BlendState> {
         }
     }
 }
-
-const BLENDS: [Blend; 4] = [Blend::Normal, Blend::Add, Blend::Multiply, Blend::Screen];
 
 /// Check WGSL with naga so a bad shader is a readable error instead of a crash.
 pub fn check_wgsl(src: &str, what: &str) -> Result<()> {
@@ -139,569 +231,306 @@ fn request_device() -> Result<(wgpu::Device, wgpu::Queue, wgpu::AdapterInfo, wgp
     Ok((device, queue, info, limits))
 }
 
-struct Layouts {
-    globals: wgpu::BindGroupLayout,
-    tex: wgpu::BindGroupLayout,
-    shader: wgpu::BindGroupLayout,
-    convert: wgpu::BindGroupLayout,
+/// A module that draws quads into a target, and what its pipelines share.
+struct QuadShader<'a> {
+    device: &'a wgpu::Device,
+    label: &'a str,
+    module: wgpu::ShaderModule,
+    layout: wgpu::PipelineLayout,
 }
 
-fn bind_group_layouts(device: &wgpu::Device) -> Layouts {
-    let tex_entry = |binding| wgpu::BindGroupLayoutEntry {
-        binding,
-        visibility: wgpu::ShaderStages::FRAGMENT | wgpu::ShaderStages::COMPUTE,
-        ty: wgpu::BindingType::Texture {
-            sample_type: wgpu::TextureSampleType::Float { filterable: true },
-            view_dimension: wgpu::TextureViewDimension::D2,
-            multisampled: false,
-        },
-        count: None,
-    };
-    let uniform_entry = |binding, dynamic| wgpu::BindGroupLayoutEntry {
-        binding,
-        visibility: wgpu::ShaderStages::VERTEX | wgpu::ShaderStages::FRAGMENT | wgpu::ShaderStages::COMPUTE,
-        ty: wgpu::BindingType::Buffer {
-            ty: wgpu::BufferBindingType::Uniform,
-            has_dynamic_offset: dynamic,
-            min_binding_size: None,
-        },
-        count: None,
-    };
-    let sampler_entry = |binding| wgpu::BindGroupLayoutEntry {
-        binding,
-        visibility: wgpu::ShaderStages::FRAGMENT,
-        ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
-        count: None,
-    };
-    let globals_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-        label: Some("globals"),
-        entries: &[uniform_entry(0, false), sampler_entry(1)],
-    });
-    let tex_layout = device
-        .create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor { label: Some("tex"), entries: &[tex_entry(0)] });
-    let shader_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-        label: Some("shader layer"),
-        entries: &[uniform_entry(0, true), tex_entry(1), sampler_entry(2)],
-    });
-    let convert_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-        label: Some("convert"),
-        entries: &[
-            wgpu::BindGroupLayoutEntry {
-                binding: 0,
-                visibility: wgpu::ShaderStages::COMPUTE,
-                ty: wgpu::BindingType::Texture {
-                    sample_type: wgpu::TextureSampleType::Float { filterable: false },
-                    view_dimension: wgpu::TextureViewDimension::D2,
-                    multisampled: false,
-                },
-                count: None,
-            },
-            wgpu::BindGroupLayoutEntry {
-                binding: 1,
-                visibility: wgpu::ShaderStages::COMPUTE,
-                ty: wgpu::BindingType::Buffer {
-                    ty: wgpu::BufferBindingType::Storage { read_only: false },
-                    has_dynamic_offset: false,
-                    min_binding_size: None,
-                },
-                count: None,
-            },
-            uniform_entry(2, false),
-        ],
-    });
-    Layouts { globals: globals_layout, tex: tex_layout, shader: shader_layout, convert: convert_layout }
-}
-
-fn composite_pipelines(
-    device: &wgpu::Device,
-    globals_layout: &wgpu::BindGroupLayout,
-    tex_layout: &wgpu::BindGroupLayout,
-) -> Result<HashMap<Blend, Vec<wgpu::RenderPipeline>>> {
-    let composite_src = include_str!("shaders/composite.wgsl");
-    check_wgsl(composite_src, "composite.wgsl")?;
-    let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-        label: Some("composite"),
-        source: wgpu::ShaderSource::Wgsl(composite_src.into()),
-    });
-    let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-        label: Some("composite"),
-        bind_group_layouts: &[Some(globals_layout), Some(tex_layout), Some(tex_layout)],
-        immediate_size: 0,
-    });
-    let attrs = wgpu::vertex_attr_array![0 => Float32x4, 1 => Float32x4, 2 => Float32x4, 3 => Float32x4, 4 => Float32x4,
-                                         5 => Float32x4, 6 => Float32x4, 7 => Float32x4, 8 => Float32x4, 9 => Float32x4];
-    let mut composite = HashMap::new();
-    for b in BLENDS {
-        let ps = blend_states(b)
-            .into_iter()
-            .map(|bs| {
-                device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                    label: Some("composite"),
-                    layout: Some(&layout),
-                    vertex: wgpu::VertexState {
-                        module: &module,
-                        entry_point: Some("vs"),
-                        compilation_options: wgpu::PipelineCompilationOptions::default(),
-                        buffers: &[Some(wgpu::VertexBufferLayout {
-                            array_stride: std::mem::size_of::<Inst>() as u64,
-                            step_mode: wgpu::VertexStepMode::Instance,
-                            attributes: &attrs,
-                        })],
-                    },
-                    primitive: wgpu::PrimitiveState::default(),
-                    depth_stencil: None,
-                    multisample: wgpu::MultisampleState::default(),
-                    fragment: Some(wgpu::FragmentState {
-                        module: &module,
-                        entry_point: Some("fs"),
-                        compilation_options: wgpu::PipelineCompilationOptions::default(),
-                        targets: &[Some(wgpu::ColorTargetState {
-                            format: TARGET,
-                            blend: Some(bs),
-                            write_mask: wgpu::ColorWrites::ALL,
-                        })],
-                    }),
-                    multiview_mask: None,
-                    cache: None,
-                })
-            })
-            .collect();
-        composite.insert(b, ps);
+impl<'a> QuadShader<'a> {
+    fn new(
+        device: &'a wgpu::Device,
+        label: &'a str,
+        source: &str,
+        groups: &[Option<&wgpu::BindGroupLayout>],
+    ) -> Result<QuadShader<'a>> {
+        let module = shader_module(device, label, source)?;
+        let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some(label),
+            bind_group_layouts: groups,
+            immediate_size: 0,
+        });
+        Ok(QuadShader { device, label, module, layout })
     }
-    Ok(composite)
+
+    /// The pipelines that draw with a blend, one after the other.
+    fn pipelines(&self, blend: Blend, buffers: &[Option<wgpu::VertexBufferLayout>]) -> Vec<wgpu::RenderPipeline> {
+        let pipeline = |blend| {
+            self.device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some(self.label),
+                layout: Some(&self.layout),
+                vertex: wgpu::VertexState {
+                    module: &self.module,
+                    entry_point: Some("vs"),
+                    compilation_options: wgpu::PipelineCompilationOptions::default(),
+                    buffers,
+                },
+                primitive: wgpu::PrimitiveState::default(),
+                depth_stencil: None,
+                multisample: wgpu::MultisampleState::default(),
+                fragment: Some(wgpu::FragmentState {
+                    module: &self.module,
+                    entry_point: Some("fs"),
+                    compilation_options: wgpu::PipelineCompilationOptions::default(),
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format: TARGET,
+                        blend: Some(blend),
+                        write_mask: wgpu::ColorWrites::ALL,
+                    })],
+                }),
+                multiview_mask: None,
+                cache: None,
+            })
+        };
+        blend_states(blend).into_iter().map(pipeline).collect()
+    }
 }
 
-fn convert_pipelines(
-    device: &wgpu::Device,
-    convert_layout: &wgpu::BindGroupLayout,
-) -> Result<(wgpu::ComputePipeline, wgpu::ComputePipeline)> {
-    let convert_src = include_str!("shaders/convert.wgsl");
-    check_wgsl(convert_src, "convert.wgsl")?;
-    let cmod = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-        label: Some("convert"),
-        source: wgpu::ShaderSource::Wgsl(convert_src.into()),
-    });
-    let clayout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-        label: Some("convert"),
-        bind_group_layouts: &[Some(convert_layout)],
-        immediate_size: 0,
-    });
-    let compute = |entry: &str| {
-        device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-            label: Some(entry),
-            layout: Some(&clayout),
-            module: &cmod,
-            entry_point: Some(entry),
-            compilation_options: wgpu::PipelineCompilationOptions::default(),
-            cache: None,
-        })
-    };
-    let yuv = compute("yuv");
-    let rgba = compute("rgba");
-    Ok((yuv, rgba))
+fn shader_module(device: &wgpu::Device, label: &str, source: &str) -> Result<wgpu::ShaderModule> {
+    check_wgsl(source, label)?;
+    let source = wgpu::ShaderSource::Wgsl(source.into());
+    Ok(device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some(label), source }))
 }
+
+fn composite_pipelines(device: &wgpu::Device, kit: &Kit) -> Result<[Vec<wgpu::RenderPipeline>; 4]> {
+    let groups = [Some(&kit.globals), Some(&kit.texture), Some(&kit.texture)];
+    let shader = QuadShader::new(device, "composite.wgsl", include_str!("shaders/composite.wgsl"), &groups)?;
+    let attributes = wgpu::vertex_attr_array![0 => Float32x4, 1 => Float32x4, 2 => Float32x4, 3 => Float32x4,
+        4 => Float32x4, 5 => Float32x4, 6 => Float32x4, 7 => Float32x4, 8 => Float32x4, 9 => Float32x4];
+    let instances = wgpu::VertexBufferLayout {
+        array_stride: INSTANCE_SIZE,
+        step_mode: wgpu::VertexStepMode::Instance,
+        attributes: &attributes,
+    };
+    Ok(BLENDS.map(|blend| shader.pipelines(blend, &[Some(instances.clone())])))
+}
+
+const INSTANCE_SIZE: u64 = std::mem::size_of::<Inst>() as u64;
 
 impl Gpu {
     pub fn new() -> Result<Gpu> {
         let (device, queue, info, limits) = request_device()?;
-        let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
-            label: Some("linear"),
-            address_mode_u: wgpu::AddressMode::ClampToEdge,
-            address_mode_v: wgpu::AddressMode::ClampToEdge,
-            mag_filter: wgpu::FilterMode::Linear,
-            min_filter: wgpu::FilterMode::Linear,
-            mipmap_filter: wgpu::MipmapFilterMode::Linear,
-            ..Default::default()
-        });
-        let Layouts { globals: globals_layout, tex: tex_layout, shader: shader_layout, convert: convert_layout } =
-            bind_group_layouts(&device);
-        let composite = composite_pipelines(&device, &globals_layout, &tex_layout)?;
-        let (yuv, rgba) = convert_pipelines(&device, &convert_layout)?;
-        let uni_align = device.limits().min_uniform_buffer_offset_alignment.max(256);
-        let shader_module_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("shader layer"),
-            bind_group_layouts: &[Some(&shader_layout)],
-            immediate_size: 0,
-        });
-        let inst_buf = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("instances"),
-            size: 64 * 1024,
-            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        let uni_buf = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("shader uniforms"),
-            size: 64 * 1024,
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        let max_texture = limits.max_texture_dimension_2d;
-        let mut gpu = Gpu {
-            device,
-            queue,
-            info,
-            max_texture,
-            sampler,
-            globals_layout,
-            tex_layout,
-            shader_layout,
-            convert_layout,
-            composite,
-            yuv,
-            rgba,
-            textures: vec![],
-            targets: vec![],
-            progs: vec![],
-            inst_buf,
-            uni_buf,
-            uni_align,
-            shader_module_layout,
-        };
-        gpu.texture_rgba8(1, 1, &[vec![255, 255, 255, 255]], "white");
+        let kit = Kit::new(&device);
+        let composite = composite_pipelines(&device, &kit)?;
+        let white = kit.texture(&device, "white", wgpu::TextureFormat::Rgba8Unorm, (extent(1, 1), 1));
+        let instances = instance_buffer(&device, 64 * 1024);
+        let gpu =
+            Gpu { device, queue, info, max_texture: limits.max_texture_dimension_2d, white, kit, composite, instances };
+        gpu.write(&gpu.white, 0, &[255; 4]);
         Ok(gpu)
     }
 
-    fn add_texture(&mut self, texture: wgpu::Texture) -> usize {
-        let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
-        let bind = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: None,
-            layout: &self.tex_layout,
-            entries: &[wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&view) }],
-        });
-        let (w, h) = (texture.width(), texture.height());
-        self.textures.push(Tex { texture, view, bind, w, h });
-        self.textures.len() - 1
+    pub fn buffer(&self, label: &str, size: u64, usage: BufferUsages) -> wgpu::Buffer {
+        self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some(label),
+            size,
+            usage,
+            mapped_at_creation: false,
+        })
     }
 
-    /// An RGBA8 (premultiplied) texture from its mip levels, largest first.
-    pub fn texture_rgba8(&mut self, w: u32, h: u32, mips: &[Vec<u8>], label: &str) -> usize {
-        let texture = self.device.create_texture(&wgpu::TextureDescriptor {
-            label: Some(label),
-            size: wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
-            mip_level_count: mips.len() as u32,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::Rgba8Unorm,
-            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-            view_formats: &[],
-            texture_binding_view_dimension: None,
-        });
-        for (level, data) in mips.iter().enumerate() {
-            let (lw, lh) = ((w >> level).max(1), (h >> level).max(1));
-            self.queue.write_texture(
-                wgpu::TexelCopyTextureInfo {
-                    texture: &texture,
-                    mip_level: level as u32,
-                    origin: wgpu::Origin3d::ZERO,
-                    aspect: wgpu::TextureAspect::All,
-                },
-                data,
-                wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(lw * 4), rows_per_image: Some(lh) },
-                wgpu::Extent3d { width: lw, height: lh, depth_or_array_layers: 1 },
-            );
+    /// A texture from its mip levels, largest first. Color is premultiplied.
+    pub fn image(
+        &self,
+        label: &str,
+        format: wgpu::TextureFormat,
+        (width, height): (u32, u32),
+        levels: &[Vec<u8>],
+    ) -> Texture {
+        let texture = self.kit.texture(&self.device, label, format, (extent(width, height), levels.len() as u32));
+        for (level, pixels) in (0..).zip(levels) {
+            self.write(&texture, level, pixels);
         }
-        self.add_texture(texture)
+        texture
     }
 
-    pub fn texture_r8(&mut self, w: u32, h: u32, data: &[u8]) -> usize {
-        let texture = self.device.create_texture_with_data(
-            &self.queue,
-            &wgpu::TextureDescriptor {
-                label: Some("glyphs"),
-                size: wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: wgpu::TextureDimension::D2,
-                format: wgpu::TextureFormat::R8Unorm,
-                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-                view_formats: &[],
-                texture_binding_view_dimension: None,
-            },
-            wgpu::util::TextureDataOrder::LayerMajor,
-            data,
-        );
-        self.add_texture(texture)
-    }
-
-    pub fn write_rgba8(&self, tex: usize, data: &[u8]) {
-        let t = &self.textures[tex];
+    pub fn write(&self, texture: &Texture, mip_level: u32, pixels: &[u8]) {
+        let texture = &texture.pixels;
+        let (width, height) = ((texture.width() >> mip_level).max(1), (texture.height() >> mip_level).max(1));
         self.queue.write_texture(
-            wgpu::TexelCopyTextureInfo {
-                texture: &t.texture,
-                mip_level: 0,
-                origin: wgpu::Origin3d::ZERO,
-                aspect: wgpu::TextureAspect::All,
+            wgpu::TexelCopyTextureInfo { mip_level, ..texture.as_image_copy() },
+            pixels,
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(pixels.len() as u32 / height),
+                rows_per_image: Some(height),
             },
-            data,
-            wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(t.w * 4), rows_per_image: Some(t.h) },
-            wgpu::Extent3d { width: t.w, height: t.h, depth_or_array_layers: 1 },
+            extent(width, height),
         );
-    }
-
-    fn float_texture(&mut self, w: u32, h: u32, label: &str) -> usize {
-        let texture = self.device.create_texture(&wgpu::TextureDescriptor {
-            label: Some(label),
-            size: wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: TARGET,
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT
-                | wgpu::TextureUsages::TEXTURE_BINDING
-                | wgpu::TextureUsages::COPY_SRC
-                | wgpu::TextureUsages::COPY_DST,
-            view_formats: &[],
-            texture_binding_view_dimension: None,
-        });
-        self.add_texture(texture)
     }
 
     /// A render target of a size; `backdrop` gives it a copy texture for shaders that read what's below.
-    pub fn target(&mut self, w: u32, h: u32, backdrop: bool) -> Result<usize> {
-        if w > self.max_texture || h > self.max_texture {
-            bail!("{w}x{h} is larger than this GPU's largest texture ({})", self.max_texture);
+    pub fn target(&self, width: u32, height: u32, backdrop: Backdrop) -> Result<Target> {
+        if width > self.max_texture || height > self.max_texture {
+            bail!("{width}x{height} is larger than this GPU's largest texture ({})", self.max_texture);
         }
-        let tex = self.float_texture(w, h, "target");
-        let backdrop = backdrop.then(|| self.float_texture(w, h, "backdrop"));
-        let ubuf = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("globals"),
-            contents: bytemuck::cast_slice(&[w as f32, h as f32, 0.0, 0.0]),
-            usage: wgpu::BufferUsages::UNIFORM,
-        });
-        let globals = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("globals"),
-            layout: &self.globals_layout,
-            entries: &[
-                wgpu::BindGroupEntry { binding: 0, resource: ubuf.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(&self.sampler) },
-            ],
-        });
-        self.targets.push(Target { tex, globals, backdrop });
-        Ok(self.targets.len() - 1)
+        let texture = |label| self.kit.texture(&self.device, label, TARGET, (extent(width, height), 1));
+        let size = self.buffer("globals", 16, BufferUsages::UNIFORM | BufferUsages::COPY_DST);
+        self.queue.write_buffer(&size, 0, bytemuck::cast_slice(&[width as f32, height as f32, 0.0, 0.0]));
+        let resources = [size.as_entire_binding(), BindingResource::Sampler(&self.kit.sampler)];
+        Ok(Target {
+            texture: texture("target"),
+            backdrop: (backdrop == Backdrop::Read).then(|| texture("backdrop")),
+            globals: bind_group(&self.device, &self.kit.globals, &resources),
+        })
     }
 
     /// Compile a shader layer drawing into `target`.
-    pub fn shader_prog(&mut self, src: &str, what: &str, target: usize) -> Result<usize> {
-        check_wgsl(src, what)?;
-        let module = self.device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some(what),
-            source: wgpu::ShaderSource::Wgsl(src.into()),
-        });
-        let mut pipelines = HashMap::new();
-        for b in BLENDS {
-            let ps = blend_states(b)
-                .into_iter()
-                .map(|bs| {
-                    self.device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                        label: Some(what),
-                        layout: Some(&self.shader_module_layout),
-                        vertex: wgpu::VertexState {
-                            module: &module,
-                            entry_point: Some("vs"),
-                            compilation_options: wgpu::PipelineCompilationOptions::default(),
-                            buffers: &[],
-                        },
-                        primitive: wgpu::PrimitiveState::default(),
-                        depth_stencil: None,
-                        multisample: wgpu::MultisampleState::default(),
-                        fragment: Some(wgpu::FragmentState {
-                            module: &module,
-                            entry_point: Some("fs"),
-                            compilation_options: wgpu::PipelineCompilationOptions::default(),
-                            targets: &[Some(wgpu::ColorTargetState {
-                                format: TARGET,
-                                blend: Some(bs),
-                                write_mask: wgpu::ColorWrites::ALL,
-                            })],
-                        }),
-                        multiview_mask: None,
-                        cache: None,
-                    })
-                })
-                .collect();
-            pipelines.insert(b, ps);
-        }
-        let backdrop = self.targets[target].backdrop.unwrap_or(WHITE);
-        let bind = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some(what),
-            layout: &self.shader_layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
-                        buffer: &self.uni_buf,
-                        offset: 0,
-                        size: wgpu::BufferSize::new(SHADER_UNIFORM_SIZE),
-                    }),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::TextureView(&self.textures[backdrop].view),
-                },
-                wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::Sampler(&self.sampler) },
-            ],
-        });
-        self.progs.push(ShaderProg { pipelines, bind });
-        Ok(self.progs.len() - 1)
+    pub fn program(&self, source: &str, target: &Target, blend: Blend) -> Result<Program> {
+        let shader = QuadShader::new(&self.device, "shader", source, &[Some(&self.kit.shader)])?;
+        let size = std::mem::size_of::<Uniforms>() as u64;
+        let uniforms = self.buffer("shader uniforms", size, BufferUsages::UNIFORM | BufferUsages::COPY_DST);
+        let resources = [
+            uniforms.as_entire_binding(),
+            BindingResource::TextureView(&target.backdrop.as_ref().unwrap_or(&self.white).view),
+            BindingResource::Sampler(&self.kit.sampler),
+        ];
+        let bind = bind_group(&self.device, &self.kit.shader, &resources);
+        Ok(Program { pipelines: shader.pipelines(blend, &[]), bind, uniforms })
     }
 
-    /// Upload a frame's instances and shader uniforms, growing the buffers when needed.
-    pub fn upload(&mut self, inst: &[Inst], uniforms: &[u8]) {
-        let ib = bytemuck::cast_slice(inst);
-        if ib.len() as u64 > self.inst_buf.size() {
-            self.inst_buf = self.device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("instances"),
-                size: (ib.len() as u64).next_power_of_two(),
-                usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            });
-        }
-        if !ib.is_empty() {
-            self.queue.write_buffer(&self.inst_buf, 0, ib);
-        }
-        // WARNING: shader bind groups point at this buffer, so it can't grow here; Scene::uniform_capacity sizes it.
-        assert!(uniforms.len() as u64 <= self.uni_buf.size(), "shader uniform buffer too small");
-        if !uniforms.is_empty() {
-            self.queue.write_buffer(&self.uni_buf, 0, uniforms);
-        }
+    pub fn write_uniforms(&self, program: &Program, uniforms: &Uniforms) {
+        self.queue.write_buffer(&program.uniforms, 0, bytemuck::cast_slice(uniforms));
     }
 
-    pub fn ensure_uniform_capacity(&mut self, bytes: u64) {
-        if bytes > self.uni_buf.size() {
-            self.uni_buf = self.device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("shader uniforms"),
-                size: bytes.next_power_of_two(),
-                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            });
+    /// Upload a frame's instances, growing the buffer when needed.
+    pub fn write_instances(&mut self, instances: &[Inst]) {
+        let bytes: &[u8] = bytemuck::cast_slice(instances);
+        if bytes.len() as u64 > self.instances.size() {
+            self.instances = instance_buffer(&self.device, (bytes.len() as u64).next_power_of_two());
         }
+        self.queue.write_buffer(&self.instances, 0, bytes);
     }
 
-    /// Record a target's ops: draws share one render pass until a shader needs the backdrop or a group
-    /// needs its own layer.
-    pub fn record(&self, enc: &mut wgpu::CommandEncoder, target: usize, clear: [f64; 4], ops: &[Op]) {
-        let mut cleared = false;
-        let mut i = 0;
-        while i < ops.len() {
-            if let Op::Isolate { target: t, ops: inner } = &ops[i] {
-                self.record(enc, *t, [0.0; 4], inner);
-                i += 1;
-                continue;
-            }
-            if self.needs_backdrop(&ops[i], target) {
-                if !cleared {
-                    self.pass(enc, target, Some(clear), &[]);
-                    cleared = true;
-                }
-                let tg = &self.targets[target];
-                let src = &self.textures[tg.tex].texture;
-                let dst = &self.textures[tg.backdrop.unwrap()].texture;
-                enc.copy_texture_to_texture(src.as_image_copy(), dst.as_image_copy(), src.size());
-            }
-            let mut j = i + 1;
-            while j < ops.len() && !matches!(ops[j], Op::Isolate { .. }) && !self.needs_backdrop(&ops[j], target) {
-                j += 1;
-            }
-            self.pass(enc, target, (!cleared).then_some(clear), &ops[i..j]);
-            cleared = true;
-            i = j;
-        }
-        if !cleared {
-            self.pass(enc, target, Some(clear), &[]);
-        }
-    }
-
-    fn needs_backdrop(&self, op: &Op, target: usize) -> bool {
-        matches!(op, Op::Shader { .. }) && self.targets[target].backdrop.is_some() && shader_reads_backdrop(op)
-    }
-
-    fn pass(&self, enc: &mut wgpu::CommandEncoder, target: usize, clear: Option<[f64; 4]>, ops: &[Op]) {
-        let tg = &self.targets[target];
-        let view = &self.textures[tg.tex].view;
-        let load = match clear {
-            Some(c) => wgpu::LoadOp::Clear(wgpu::Color { r: c[0] * c[3], g: c[1] * c[3], b: c[2] * c[3], a: c[3] }),
-            None => wgpu::LoadOp::Load,
-        };
-        let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
-            label: None,
-            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                view,
-                depth_slice: None,
-                resolve_target: None,
-                ops: wgpu::Operations { load, store: wgpu::StoreOp::Store },
-            })],
-            depth_stencil_attachment: None,
-            timestamp_writes: None,
-            occlusion_query_set: None,
-            multiview_mask: None,
-        });
-        let stride = std::mem::size_of::<Inst>() as u64;
+    /// Record a target's ops. Its first pass clears it.
+    pub fn record(&self, enc: &mut wgpu::CommandEncoder, target: &Target, clear: [f64; 4], ops: &[Op]) {
+        let [r, g, b, a] = clear;
+        let mut clear = Some(wgpu::Color { r: r * a, g: g * a, b: b * a, a });
         for op in ops {
             match op {
-                Op::Draw { blend, tex, mask, first, count } => {
-                    pass.set_bind_group(0, &tg.globals, &[]);
-                    pass.set_bind_group(1, &self.textures[*tex].bind, &[]);
-                    pass.set_bind_group(2, &self.textures[*mask].bind, &[]);
-                    pass.set_vertex_buffer(
-                        0,
-                        self.inst_buf.slice(u64::from(*first) * stride..u64::from(*first + *count) * stride),
-                    );
-                    for p in &self.composite[blend] {
-                        pass.set_pipeline(p);
-                        pass.draw(0..6, 0..*count);
+                Op::Pass(draws) => self.pass(enc, target, clear.take(), draws),
+                Op::Isolate { target, ops } => self.record(enc, target, [0.0; 4], ops),
+                Op::CopyTo(backdrop) => {
+                    if clear.is_some() {
+                        self.pass(enc, target, clear.take(), &[]);
                     }
+                    let (from, to) = (&target.texture.pixels, &backdrop.pixels);
+                    enc.copy_texture_to_texture(from.as_image_copy(), to.as_image_copy(), from.size());
                 }
-                Op::Shader { prog, blend, uoff } => {
-                    let p = &self.progs[*prog];
-                    pass.set_bind_group(0, &p.bind, &[*uoff & !READS_BACKDROP]);
-                    for pl in &p.pipelines[blend] {
-                        pass.set_pipeline(pl);
-                        pass.draw(0..6, 0..1);
-                    }
+            }
+        }
+        if clear.is_some() {
+            self.pass(enc, target, clear, &[]);
+        }
+    }
+
+    fn pass(&self, enc: &mut wgpu::CommandEncoder, target: &Target, clear: Option<wgpu::Color>, draws: &[Draw]) {
+        let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: &target.texture.view,
+                depth_slice: None,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: clear.map_or(wgpu::LoadOp::Load, wgpu::LoadOp::Clear),
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            ..Default::default()
+        });
+        for draw in draws {
+            let (pipelines, count) = match draw {
+                Draw::Quads { blend, texture, mask, instances } => {
+                    pass.set_bind_group(0, &target.globals, &[]);
+                    pass.set_bind_group(1, &texture.bind, &[]);
+                    pass.set_bind_group(2, &mask.bind, &[]);
+                    let bytes = u64::from(instances.start) * INSTANCE_SIZE..u64::from(instances.end) * INSTANCE_SIZE;
+                    pass.set_vertex_buffer(0, self.instances.slice(bytes));
+                    (&self.composite[*blend as usize], instances.len() as u32)
                 }
-                Op::Isolate { .. } => unreachable!(),
+                Draw::Shader(program) => {
+                    pass.set_bind_group(0, &program.bind, &[]);
+                    (&program.pipelines, 1)
+                }
+            };
+            for pipeline in pipelines {
+                pass.set_pipeline(pipeline);
+                pass.draw(0..6, 0..count);
             }
         }
     }
 
-    /// Convert the composition target to YUV 4:2:0 or RGBA8 in `out`.
-    pub fn convert(&self, enc: &mut wgpu::CommandEncoder, target: usize, out: &wgpu::Buffer, frame: u32, yuv: bool) {
-        let tg = &self.targets[target];
-        let t = &self.textures[tg.tex];
-        let params = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("convert"),
-            contents: bytemuck::cast_slice(&[t.w, t.h, frame, 0]),
-            usage: wgpu::BufferUsages::UNIFORM,
+    /// What turns a target's pixels into bytes to read back.
+    pub fn converter(&self, target: &Target, format: PixelFormat) -> Result<Converter> {
+        let (width, height) = (target.texture.pixels.width(), target.texture.pixels.height());
+        let pixels = u64::from(width) * u64::from(height);
+        let (entry, size, groups) = match format {
+            PixelFormat::Yuv420 => ("yuv", pixels * 3 / 2, ((width / 8).div_ceil(8), (height / 2).div_ceil(8))),
+            PixelFormat::Rgba => ("rgba", pixels * 4, (width.div_ceil(8), height.div_ceil(8))),
+        };
+        let pipeline = self.device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some(entry),
+            layout: None,
+            module: &shader_module(&self.device, "convert.wgsl", include_str!("shaders/convert.wgsl"))?,
+            entry_point: Some(entry),
+            compilation_options: wgpu::PipelineCompilationOptions::default(),
+            cache: None,
         });
-        let bind = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("convert"),
-            layout: &self.convert_layout,
-            entries: &[
-                wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&t.view) },
-                wgpu::BindGroupEntry { binding: 1, resource: out.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 2, resource: params.as_entire_binding() },
-            ],
-        });
-        let mut cp = enc.begin_compute_pass(&wgpu::ComputePassDescriptor::default());
-        cp.set_pipeline(if yuv { &self.yuv } else { &self.rgba });
-        cp.set_bind_group(0, &bind, &[]);
-        if yuv {
-            cp.dispatch_workgroups((t.w / 8).div_ceil(8), (t.h / 2).div_ceil(8), 1);
-        } else {
-            cp.dispatch_workgroups(t.w.div_ceil(8), t.h.div_ceil(8), 1);
-        }
+        let output = self.buffer("converted", size, BufferUsages::STORAGE | BufferUsages::COPY_SRC);
+        let params = self.buffer("convert", 16, BufferUsages::UNIFORM | BufferUsages::COPY_DST);
+        let resources = [
+            BindingResource::TextureView(&target.texture.view),
+            output.as_entire_binding(),
+            params.as_entire_binding(),
+        ];
+        let bind = bind_group(&self.device, &pipeline.get_bind_group_layout(0), &resources);
+        Ok(Converter { pipeline, bind, params, output, frame_size: [width, height], groups })
+    }
+
+    /// Convert a frame and copy it to a buffer the CPU can read.
+    pub fn convert(&self, enc: &mut wgpu::CommandEncoder, converter: &Converter, frame: u32, into: &wgpu::Buffer) {
+        let [width, height] = converter.frame_size;
+        self.queue.write_buffer(&converter.params, 0, bytemuck::cast_slice(&[width, height, frame, 0]));
+        let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor::default());
+        pass.set_pipeline(&converter.pipeline);
+        pass.set_bind_group(0, &converter.bind, &[]);
+        pass.dispatch_workgroups(converter.groups.0, converter.groups.1, 1);
+        drop(pass);
+        enc.copy_buffer_to_buffer(&converter.output, 0, into, 0, converter.output.size());
     }
 }
 
-/// Size of one shader layer's uniform block (must match `U` in `shader_layer.wgsl`).
-pub const SHADER_UNIFORM_SIZE: u64 = 5 * 16 + 16 * 16;
-/// Flag carried in a Shader op's uniform offset: the shader reads the backdrop. Offsets are 256-aligned,
-/// so the low bit is free.
-pub const READS_BACKDROP: u32 = 1;
+fn instance_buffer(device: &wgpu::Device, size: u64) -> wgpu::Buffer {
+    let usage = BufferUsages::VERTEX | BufferUsages::COPY_DST;
+    device.create_buffer(&wgpu::BufferDescriptor { label: Some("instances"), size, usage, mapped_at_creation: false })
+}
 
-fn shader_reads_backdrop(op: &Op) -> bool {
-    match op {
-        Op::Shader { uoff, .. } => (*uoff & READS_BACKDROP) != 0,
-        _ => false,
+/// Whether a target's shaders read what's below them.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Backdrop {
+    Read,
+    Unread,
+}
+
+#[derive(Clone, Copy)]
+pub enum PixelFormat {
+    Yuv420,
+    Rgba,
+}
+
+pub struct Converter {
+    pipeline: wgpu::ComputePipeline,
+    bind: wgpu::BindGroup,
+    params: wgpu::Buffer,
+    output: wgpu::Buffer,
+    frame_size: [u32; 2],
+    groups: (u32, u32),
+}
+
+impl Converter {
+    /// A buffer that holds one converted frame, for the CPU to read.
+    pub fn readback(&self, gpu: &Gpu) -> wgpu::Buffer {
+        gpu.buffer("readback", self.output.size(), BufferUsages::MAP_READ | BufferUsages::COPY_DST)
     }
 }
