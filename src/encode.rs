@@ -1,27 +1,67 @@
 use crate::spec::{Audio, Comp};
 use anyhow::{Context, Result, bail};
 use clap::ValueEnum;
-use std::path::Path;
+use std::ops::Range;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 
-#[derive(Clone, Copy, Debug, PartialEq, ValueEnum)]
+#[derive(Clone, Copy, Debug, ValueEnum)]
 pub enum Codec {
     H264,
     Hevc,
     Prores,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, ValueEnum)]
+#[derive(Clone, Copy, ValueEnum)]
 pub enum Quality {
     Draft,
     Standard,
     High,
 }
 
-#[derive(Clone, Debug)]
-pub struct Opts {
-    pub quality: Quality,
-    pub bitrate: Option<String>,
+#[derive(clap::Args)]
+pub struct Output {
+    /// Output file: .mp4, .mov or .mkv (`ProRes`: .mov or .mkv).
+    #[arg(short, long)]
+    pub out: PathBuf,
+    #[arg(long, value_enum, default_value = "h264")]
+    codec: Codec,
+    /// auto, hardware, software, or an ffmpeg encoder name such as libx264.
+    #[arg(long, default_value = "auto")]
+    encoder: String,
+    #[arg(long, value_enum, default_value = "standard")]
+    quality: Quality,
+    /// Target bitrate such as 12M, overriding --quality's.
+    #[arg(long)]
+    bitrate: Option<String>,
+}
+
+/// What a codec can be encoded with, best first, and the files it goes in.
+struct Support {
+    hardware: &'static [&'static str],
+    software: &'static str,
+    extensions: &'static [&'static str],
+}
+
+impl Codec {
+    fn support(self) -> Support {
+        let mpeg = &["mp4", "mov", "mkv", "m4v"];
+        match self {
+            Codec::H264 => Support {
+                hardware: &["h264_videotoolbox", "h264_nvenc", "h264_qsv"],
+                software: "libx264",
+                extensions: mpeg,
+            },
+            Codec::Hevc => Support {
+                hardware: &["hevc_videotoolbox", "hevc_nvenc", "hevc_qsv"],
+                software: "libx265",
+                extensions: mpeg,
+            },
+            Codec::Prores => {
+                Support { hardware: &["prores_videotoolbox"], software: "prores_ks", extensions: &["mov", "mkv"] }
+            }
+        }
+    }
 }
 
 /// The ffmpeg or ffprobe to run: `YEHI_FFMPEG` / `YEHI_FFPROBE` when set, else the one on the PATH.
@@ -50,193 +90,121 @@ pub fn installed(name: &str) -> bool {
     Command::new(tool(name)).arg("-version").stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok()
 }
 
-/// The output file's extension suits the codec.
-pub fn check_output(out: &Path, codec: Codec) -> Result<()> {
-    let ext = out.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
-    let (ok, list): (&[&str], &str) = match codec {
-        Codec::Prores => (&["mov", "mkv"], ".mov or .mkv"),
-        _ => (&["mp4", "mov", "mkv", "m4v"], ".mp4, .mov or .mkv"),
-    };
-    if !ok.contains(&ext.as_str()) {
-        let name = format!("{codec:?}").to_ascii_lowercase();
-        bail!("-o {}: {name} video goes in a {list} file", out.display());
-    }
-    Ok(())
+/// A file name's extension in lowercase, or nothing.
+pub fn extension(path: &Path) -> String {
+    path.extension().unwrap_or_default().to_string_lossy().to_ascii_lowercase()
 }
 
-/// A bitrate ffmpeg reads: a number with an optional k, M or G, such as 12M or 800k.
-pub fn check_bitrate(b: &str) -> Result<()> {
-    let digits = b.strip_suffix(['k', 'K', 'm', 'M', 'g', 'G']).unwrap_or(b);
-    if digits.parse::<f64>().map_or(true, |v| !(v > 0.0 && v.is_finite())) || digits.starts_with(['+', '-']) {
-        bail!("--bitrate must be bits per second with an optional k, M or G, such as 12M or 800k, got `{b}`");
-    }
-    Ok(())
-}
-
-fn encoders() -> Result<String> {
-    let out =
-        Command::new(tool("ffmpeg")).args(["-hide_banner", "-encoders"]).output().with_context(|| missing("ffmpeg"))?;
-    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
-}
-
-fn works(name: &str) -> bool {
+fn works(encoder: &str) -> bool {
     Command::new(tool("ffmpeg"))
-        .args([
-            "-v",
-            "error",
-            "-f",
-            "lavfi",
-            "-i",
-            "color=s=256x256:d=0.1",
-            "-frames:v",
-            "2",
-            "-c:v",
-            name,
-            "-f",
-            "null",
-            "-",
-        ])
+        .args("-v error -f lavfi -i color=s=256x256:d=0.1 -frames:v 2 -c:v".split(' '))
+        .args([encoder, "-f", "null", "-"])
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .status()
-        .is_ok_and(|s| s.success())
+        .is_ok_and(|status| status.success())
 }
 
-pub fn pick(codec: Codec, pref: &str) -> Result<String> {
-    let list = encoders()?;
-    let has = |n: &str| list.split_whitespace().any(|w| w == n);
-    let (hw, sw): (&[&str], &str) = match codec {
-        Codec::H264 => (&["h264_videotoolbox", "h264_nvenc", "h264_qsv", "h264_vaapi"], "libx264"),
-        Codec::Hevc => (&["hevc_videotoolbox", "hevc_nvenc", "hevc_qsv", "hevc_vaapi"], "libx265"),
-        Codec::Prores => (&["prores_videotoolbox"], "prores_ks"),
+/// The ffmpeg encoder to use for a codec: `auto`, `hardware`, `software`, or one by name.
+pub fn pick(codec: Codec, preference: &str) -> Result<String> {
+    let listed =
+        Command::new(tool("ffmpeg")).args(["-hide_banner", "-encoders"]).output().with_context(|| missing("ffmpeg"))?;
+    let listed = String::from_utf8_lossy(&listed.stdout);
+    let listed = |encoder: &&str| listed.split_whitespace().any(|word| word == *encoder);
+    let Support { hardware, software, .. } = codec.support();
+    let hardware = || hardware.iter().copied().find(|encoder| listed(encoder) && works(encoder));
+    let software = || Some(software).filter(listed);
+    let found = match preference {
+        "auto" => hardware().or_else(software),
+        "hardware" => hardware(),
+        "software" => software(),
+        name => Some(name).filter(listed),
     };
-    match pref {
-        "software" => {
-            if !has(sw) {
-                bail!("ffmpeg here has no {sw} encoder");
-            }
-            Ok(sw.to_string())
+    found.map(str::to_string).with_context(|| {
+        format!("ffmpeg here can't encode {codec:?} with --encoder {preference}; `ffmpeg -encoders` lists what it has")
+    })
+}
+
+impl Output {
+    /// The file's extension suits the codec, and the bitrate is one ffmpeg reads.
+    pub fn check(&self) -> Result<()> {
+        let extensions = self.codec.support().extensions;
+        if !extensions.contains(&extension(&self.out).as_str()) {
+            let codec = format!("{:?}", self.codec).to_ascii_lowercase();
+            bail!("-o {}: {codec} video goes in a file ending in .{}", self.out.display(), extensions.join(" or ."));
         }
-        "auto" | "hardware" => {
-            for n in hw {
-                if has(n) && !needs_device_setup(n) && works(n) {
-                    return Ok(n.to_string());
-                }
-            }
-            if pref == "hardware" {
-                bail!("no working hardware {codec:?} encoder found");
-            }
-            if !has(sw) {
-                bail!("ffmpeg here has no {codec:?} encoder");
-            }
-            Ok(sw.to_string())
+        let Some(bitrate) = &self.bitrate else { return Ok(()) };
+        let digits = bitrate.strip_suffix(['k', 'K', 'm', 'M', 'g', 'G']).unwrap_or(bitrate);
+        let positive = digits.parse().is_ok_and(|x: f64| x > 0.0 && x.is_finite());
+        if !positive || digits.starts_with('+') {
+            bail!("--bitrate must be bits per second with an optional k, M or G, such as 12M or 800k, got `{bitrate}`");
         }
-        name => {
-            if !has(name) {
-                bail!("ffmpeg here has no encoder named {name}");
+        Ok(())
+    }
+
+    pub fn pick(&self) -> Result<String> {
+        pick(self.codec, &self.encoder)
+    }
+
+    fn video_args(&self, encoder: &str, comp: &Comp) -> String {
+        let level = self.quality as usize;
+        let bitrate = self.bitrate.clone().unwrap_or_else(|| {
+            let bits = f64::from(comp.width) * f64::from(comp.height) * comp.fps * [0.05, 0.16, 0.3][level];
+            format!("{}k", (bits / 1000.0).round() as u64)
+        });
+        let rate = |crf: [u32; 3]| match &self.bitrate {
+            Some(bitrate) => format!("-b:v {bitrate}"),
+            None => format!("-crf {}", crf[level]),
+        };
+        let preset = ["ultrafast", "veryfast", "medium"][level];
+        let keyframes = format!("-g {}", (comp.fps * 2.0).round() as u32);
+        match encoder {
+            "prores_ks" => format!("-profile:v {}", ["1", "3", "3"][level]),
+            "prores_videotoolbox" => format!("-profile:v {}", ["lt", "hq", "hq"][level]),
+            "libx264" => format!("-preset {preset} {} {keyframes}", rate([28, 20, 17])),
+            "libx265" => {
+                let rate = rate([30, 23, 20]);
+                format!("-preset {preset} {rate} -tag:v hvc1 -x265-params log-level=error {keyframes}")
             }
-            Ok(name.to_string())
+            _ if encoder.contains("nvenc") => {
+                format!("-preset {} -b:v {bitrate} {keyframes}", ["p3", "p3", "p5"][level])
+            }
+            _ => {
+                let speed = if encoder.contains("videotoolbox") { "-allow_sw 1 -prio_speed 1 " } else { "" };
+                let tag = if encoder.starts_with("hevc") { "-tag:v hvc1 " } else { "" };
+                format!("-b:v {bitrate} {speed}{tag}{keyframes}")
+            }
         }
+    }
+
+    /// Start ffmpeg reading raw frames from stdin and mixing in `audio`, for a span of the timeline in seconds.
+    pub fn encode(&self, encoder: &str, comp: &Comp, audio: &[Audio], span: Range<f64>) -> Result<Child> {
+        let mut cmd = Command::new(tool("ffmpeg"));
+        cmd.args("-y -hide_banner -loglevel error -nostdin -f rawvideo -pix_fmt yuv420p".split(' '));
+        cmd.args("-color_range tv -colorspace bt709 -color_primaries bt709 -color_trc bt709".split(' '));
+        cmd.args(["-s", &format!("{}x{}", comp.width, comp.height), "-r", &comp.fps.to_string(), "-i", "pipe:0"]);
+        for track in audio {
+            if track.looped {
+                cmd.args(["-stream_loop", "-1"]);
+            }
+            cmd.arg("-i").arg(&track.src);
+        }
+        if !audio.is_empty() {
+            cmd.args(["-filter_complex", &audio_graph(audio, comp, &span), "-map", "0:v", "-map", "[aout]"]);
+            let codec = if encoder.starts_with("prores") { "-c:a pcm_s16le" } else { "-c:a aac -b:a 192k" };
+            cmd.args(codec.split(' '));
+        }
+        cmd.args(["-c:v", encoder]).args(self.video_args(encoder, comp).split(' '));
+        cmd.args(["-t", &(span.end - span.start).to_string()]);
+        if extension(&self.out) != "mkv" {
+            cmd.args(["-movflags", "+faststart"]);
+        }
+        cmd.arg(&self.out).stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::piped());
+        cmd.spawn().with_context(|| missing("ffmpeg"))
     }
 }
 
-fn video_args(enc: &str, o: &Opts, comp: &Comp) -> Vec<String> {
-    let bpp = match o.quality {
-        Quality::Draft => 0.05,
-        Quality::Standard => 0.16,
-        Quality::High => 0.3,
-    };
-    let bitrate = o.bitrate.clone().unwrap_or_else(|| {
-        let bps = f64::from(comp.width) * f64::from(comp.height) * comp.fps * bpp;
-        format!("{}k", (bps / 1000.0).round() as u64)
-    });
-    let s = |v: &[&str]| v.iter().map(std::string::ToString::to_string).collect::<Vec<_>>();
-    let mut a = s(&["-c:v", enc]);
-    match enc {
-        "libx264" | "libx265" => {
-            let (preset, crf) = match o.quality {
-                Quality::Draft => ("ultrafast", if enc == "libx264" { 28 } else { 30 }),
-                Quality::Standard => ("veryfast", if enc == "libx264" { 20 } else { 23 }),
-                Quality::High => ("medium", if enc == "libx264" { 17 } else { 20 }),
-            };
-            a.extend(s(&["-preset", preset]));
-            match &o.bitrate {
-                Some(b) => a.extend(s(&["-b:v", b])),
-                None => a.extend(s(&["-crf", &crf.to_string()])),
-            }
-            if enc == "libx265" {
-                a.extend(s(&["-tag:v", "hvc1", "-x265-params", "log-level=error"]));
-            }
-        }
-        "prores_ks" => a.extend(s(&["-profile:v", if o.quality == Quality::Draft { "1" } else { "3" }])),
-        "prores_videotoolbox" => a.extend(s(&["-profile:v", if o.quality == Quality::Draft { "lt" } else { "hq" }])),
-        e if e.contains("nvenc") => {
-            a.extend(s(&["-preset", if o.quality == Quality::High { "p5" } else { "p3" }, "-b:v", &bitrate]));
-        }
-        e => {
-            a.extend(s(&["-b:v", &bitrate]));
-            if e.contains("videotoolbox") {
-                a.extend(s(&["-allow_sw", "1", "-prio_speed", "1"]));
-            }
-            if e.starts_with("hevc") {
-                a.extend(s(&["-tag:v", "hvc1"]));
-            }
-        }
-    }
-    if !enc.starts_with("prores") {
-        a.extend(s(&["-g", &((comp.fps * 2.0).round() as u32).to_string()]));
-    }
-    a
-}
-
-/// Start ffmpeg reading raw frames from stdin. `audio` is everything to mix in (spec audio and video layers).
-/// `span` is the part of the timeline being rendered, in seconds.
-pub fn spawn(out: &Path, comp: &Comp, audio: &[Audio], enc: &str, o: &Opts, span: (f64, f64)) -> Result<Child> {
-    let duration = comp.duration;
-    let mut cmd = Command::new(tool("ffmpeg"));
-    cmd.args(["-y", "-hide_banner", "-loglevel", "error", "-nostdin"]);
-    cmd.args([
-        "-f",
-        "rawvideo",
-        "-pix_fmt",
-        "yuv420p",
-        "-color_range",
-        "tv",
-        "-colorspace",
-        "bt709",
-        "-color_primaries",
-        "bt709",
-        "-color_trc",
-        "bt709",
-    ]);
-    cmd.args(["-s", &format!("{}x{}", comp.width, comp.height), "-r", &comp.fps.to_string(), "-i", "pipe:0"]);
-    for a in audio {
-        if a.looped {
-            cmd.args(["-stream_loop", "-1"]);
-        }
-        cmd.arg("-i").arg(&a.src);
-    }
-    if !audio.is_empty() {
-        let graph = audio_graph(audio, comp.loudness, duration, span);
-        cmd.args(["-filter_complex", &graph, "-map", "0:v", "-map", "[aout]"]);
-        if enc.starts_with("prores") {
-            cmd.args(["-c:a", "pcm_s16le"]);
-        } else {
-            cmd.args(["-c:a", "aac", "-b:a", "192k"]);
-        }
-    }
-    cmd.args(video_args(enc, o, comp));
-    cmd.args(["-t", &(span.1 - span.0).to_string()]);
-    let ext = out.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
-    if ext == "mp4" || ext == "mov" || ext == "m4v" {
-        cmd.args(["-movflags", "+faststart"]);
-    }
-    cmd.arg(out);
-    cmd.stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::piped());
-    cmd.spawn().with_context(|| missing("ffmpeg"))
-}
-
-fn audio_filters(index: usize, audio: &crate::spec::Audio, duration: f64) -> String {
+fn audio_filters(index: usize, audio: &Audio, duration: f64) -> String {
     let dur = audio.duration.unwrap_or(duration - audio.start).max(0.0);
     let seconds_before_video = (-audio.start).max(0.0);
     let mut filters = vec![
@@ -259,20 +227,15 @@ fn audio_filters(index: usize, audio: &crate::spec::Audio, duration: f64) -> Str
     format!("{}[a{index}];", filters.join(","))
 }
 
-fn audio_graph(audio: &[crate::spec::Audio], loudness: Option<f64>, duration: f64, span: (f64, f64)) -> String {
-    let tracks: String = audio.iter().enumerate().map(|(index, a)| audio_filters(index, a, duration)).collect();
-    let inputs = (0..audio.len()).map(|index| format!("[a{index}]")).collect::<Vec<_>>().concat();
+fn audio_graph(audio: &[Audio], comp: &Comp, span: &Range<f64>) -> String {
+    let tracks: Vec<String> = (0..).zip(audio).map(|(i, track)| audio_filters(i, track, comp.duration)).collect();
+    let inputs: Vec<String> = (0..audio.len()).map(|i| format!("[a{i}]")).collect();
     let mix = format!(
-        "amix=inputs={}:normalize=0:dropout_transition=0,apad=whole_dur={},atrim=start={}:end={},asetpts=N/SR/TB",
+        "amix=inputs={}:normalize=0:dropout_transition=0,apad=whole_dur={end},atrim=start={}:end={end},asetpts=N/SR/TB",
         audio.len(),
-        span.1,
-        span.0,
-        span.1
+        span.start,
+        end = span.end
     );
-    let level = loudness.map(|l| format!(",loudnorm=I={l}:TP=-1.5:LRA=11,aresample=48000")).unwrap_or_default();
-    format!("{tracks}{inputs}{mix}{level}[aout]")
-}
-
-fn needs_device_setup(encoder: &str) -> bool {
-    encoder.ends_with("vaapi")
+    let level = comp.loudness.map(|l| format!(",loudnorm=I={l}:TP=-1.5:LRA=11,aresample=48000")).unwrap_or_default();
+    format!("{}{}{mix}{level}[aout]", tracks.concat(), inputs.concat())
 }

@@ -3,6 +3,7 @@ mod effects;
 mod encode;
 mod expr;
 mod gpu;
+mod render;
 mod scene;
 mod sheet;
 mod spec;
@@ -11,13 +12,13 @@ mod video;
 
 use anyhow::{Result, anyhow, bail};
 use clap::{Parser, Subcommand};
-use encode::{Codec, Opts, Quality};
-use gpu::{Converter, Gpu, PixelFormat};
-use scene::{Frame, Scene};
-use std::collections::VecDeque;
-use std::io::{Read, Write};
+use encode::{Codec, Output};
+use gpu::Gpu;
+use scene::Scene;
+use spec::Comp;
+use std::ops::Range;
+use std::panic::resume_unwind;
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::sync_channel;
 use std::time::Instant;
 
 #[derive(Parser)]
@@ -34,19 +35,8 @@ struct Cli {
 #[derive(clap::Args)]
 struct VideoArgs {
     spec: PathBuf,
-    /// Output file: .mp4, .mov or .mkv (`ProRes`: .mov or .mkv).
-    #[arg(short, long)]
-    out: PathBuf,
-    #[arg(long, value_enum, default_value = "h264")]
-    codec: Codec,
-    /// auto, hardware, software, or an ffmpeg encoder name such as libx264.
-    #[arg(long, default_value = "auto")]
-    encoder: String,
-    #[arg(long, value_enum, default_value = "standard")]
-    quality: Quality,
-    /// Target bitrate such as 12M, overriding --quality's.
-    #[arg(long)]
-    bitrate: Option<String>,
+    #[command(flatten)]
+    output: Output,
     /// Leave out the audio.
     #[arg(long)]
     no_audio: bool,
@@ -114,7 +104,7 @@ fn run() -> Result<()> {
         Cmd::Info => info(),
         Cmd::Check { spec } => check(&spec),
         Cmd::Video(args) => video(args),
-        Cmd::Still { spec, times, out } => stills(&spec, times, &out),
+        Cmd::Still { spec, times, out } => stills(&spec, &times, &out),
         Cmd::Sheet { spec, out, count, times, width } => contact_sheet(&spec, &out, count, times, width),
     }
 }
@@ -157,88 +147,75 @@ fn check(spec: &Path) -> Result<()> {
     Ok(())
 }
 
-fn frame_range(comp: &spec::Comp, start: Option<f64>, end: Option<f64>) -> Result<std::ops::Range<u32>> {
-    let first = match start {
-        None => 0,
-        Some(s) if s.is_finite() && s >= 0.0 && s < comp.duration => time_to_frame(comp, s),
-        Some(s) => bail!("--start must be from 0 to before the video's end at {}s, got {s}", comp.duration),
-    };
-    let last = match end {
-        None => comp.frames,
-        Some(e) if e.is_finite() && e <= comp.duration + 1e-9 => ((e * comp.fps).round() as u32).min(comp.frames),
-        Some(e) => bail!("--end must be at most the video's {}s, got {e}", comp.duration),
-    };
-    if last <= first {
+fn frame_range(comp: &Comp, start: Option<f64>, end: Option<f64>) -> Result<Range<u32>> {
+    let start = start.unwrap_or(0.0);
+    if !(0.0..comp.duration).contains(&start) {
+        bail!("--start must be from 0 to before the video's end at {}s, got {start}", comp.duration);
+    }
+    if let Some(end) = end.filter(|end| !(0.0..=comp.duration + 1e-9).contains(end)) {
+        bail!("--end must be from 0 to the video's {}s, got {end}", comp.duration);
+    }
+    let last = end.map_or(comp.frames, |end| ((end * comp.fps).round() as u32).min(comp.frames));
+    let frames = comp.frame_at(start)?..last;
+    if frames.is_empty() {
         bail!("--end must come at least a frame after --start");
     }
-    Ok(first..last)
+    Ok(frames)
 }
 
 fn video(args: VideoArgs) -> Result<()> {
-    let VideoArgs { spec, out, codec, encoder, quality, bitrate, no_audio, start, end, benchmark } = args;
-    let t0 = Instant::now();
-    encode::check_output(&out, codec)?;
-    if let Some(b) = &bitrate {
-        encode::check_bitrate(b)?;
-    }
+    let VideoArgs { spec, output, no_audio, start, end, benchmark } = args;
+    let started = Instant::now();
+    output.check()?;
     let comp = spec::load(&spec)?;
     if comp.width % 8 != 0 {
         bail!("width must be a multiple of 8 for video output (got {})", comp.width);
     }
-    let range = frame_range(&comp, start, end)?;
-    let enc = if benchmark { "no encoder (--benchmark)".to_string() } else { encode::pick(codec, &encoder)? };
-    let gpu = Gpu::new()?;
-    let mut scene = Scene::load(&comp, gpu)?;
-    let mut audio = if no_audio { vec![] } else { comp.audio.clone() };
-    if !no_audio {
-        audio.extend(scene.video_audio.iter().cloned());
-    }
-    let loaded = t0.elapsed().as_secs_f64();
-    let opts = Opts { quality, bitrate };
-    if let Some(dir) = out.parent()
-        && !dir.as_os_str().is_empty()
-    {
-        std::fs::create_dir_all(dir)?;
-    }
-    let child = if benchmark {
-        None
+    let frames = frame_range(&comp, start, end)?;
+    let encoder = if benchmark { "no encoder (--benchmark)".to_string() } else { output.pick()? };
+    let mut scene = Scene::load(&comp, Gpu::new()?)?;
+    let audio = if no_audio { vec![] } else { [&comp.audio[..], &scene.video_audio].concat() };
+    make_parent(&output.out)?;
+    let loaded = started.elapsed().as_secs_f64();
+
+    let started = Instant::now();
+    let count = frames.len() as f64;
+    if benchmark {
+        render::video(&mut scene, frames, std::io::sink())?;
     } else {
-        let span = (f64::from(range.start) / comp.fps, f64::from(range.end) / comp.fps);
-        Some(encode::spawn(&out, &comp, &audio, &enc, &opts, span)?)
-    };
-    let t1 = Instant::now();
-    let n = range.len() as u32;
-    render_video(&mut scene, child, range)?;
-    let secs = t1.elapsed().as_secs_f64();
+        let span = f64::from(frames.start) / comp.fps..f64::from(frames.end) / comp.fps;
+        let mut ffmpeg = output.encode(&encoder, &comp, &audio, span)?;
+        let input = ffmpeg.stdin.take().ok_or_else(|| anyhow!("ffmpeg has no input"))?;
+        let ffmpeg = std::thread::spawn(|| ffmpeg.wait_with_output());
+        let rendered = render::video(&mut scene, frames, input);
+        let ffmpeg = ffmpeg.join().unwrap_or_else(|panic| resume_unwind(panic))?;
+        if !ffmpeg.status.success() {
+            bail!("ffmpeg failed ({}): {}", ffmpeg.status, String::from_utf8_lossy(&ffmpeg.stderr).trim());
+        }
+        rendered?;
+    }
+    let seconds = started.elapsed().as_secs_f64();
+    let gpu = &scene.gpu.info;
     println!(
-        "{}: {} frames ({:.2}s of video) in {:.2}s ({:.0} fps), plus {:.2}s loading, with {} on {} ({:?})",
-        out.display(),
-        n,
-        f64::from(n) / comp.fps,
-        secs,
-        f64::from(n) / secs,
-        loaded,
-        enc,
-        scene.gpu.info.name,
-        scene.gpu.info.backend
+        "{}: {count} frames ({:.2}s of video) in {seconds:.2}s ({:.0} fps), plus {loaded:.2}s loading, \
+         with {encoder} on {} ({:?})",
+        output.out.display(),
+        count / comp.fps,
+        count / seconds,
+        gpu.name,
+        gpu.backend
     );
     Ok(())
 }
 
-fn stills(spec: &Path, times: Vec<f64>, out: &Path) -> Result<()> {
+fn stills(spec: &Path, times: &[f64], out: &Path) -> Result<()> {
     let comp = spec::load(spec)?;
     let mut scene = Scene::load(&comp, Gpu::new()?)?;
-    for &t in &times {
-        check_time(&comp, t)?;
-    }
+    let frames = times.iter().map(|&time| comp.frame_at(time)).collect::<Result<Vec<_>>>()?;
     let single = times.len() == 1 && out.extension().is_some();
-    if !single {
-        std::fs::create_dir_all(out)?;
-    }
-    for t in times {
-        let img = still(&mut scene, time_to_frame(&comp, t))?;
-        let path = if single { out.to_path_buf() } else { out.join(format!("still_{t}.png")) };
-        save(&img, &path)?;
+    for (time, frame) in times.iter().zip(frames) {
+        let path = if single { out.to_path_buf() } else { out.join(format!("still_{time}.png")) };
+        save(render::still(&mut scene, frame)?, &path)?;
         println!("{}", path.display());
     }
     Ok(())
@@ -247,31 +224,18 @@ fn stills(spec: &Path, times: Vec<f64>, out: &Path) -> Result<()> {
 fn contact_sheet(spec: &Path, out: &Path, count: u32, times: Option<Vec<f64>>, width: u32) -> Result<()> {
     let comp = spec::load(spec)?;
     let mut scene = Scene::load(&comp, Gpu::new()?)?;
-    let times =
-        times.unwrap_or_else(|| (0..count).map(|k| (f64::from(k) + 0.5) * comp.duration / f64::from(count)).collect());
-    for &t in &times {
-        check_time(&comp, t)?;
-    }
-    let mut frames = Vec::new();
-    for &t in &times {
-        frames.push((t, still(&mut scene, time_to_frame(&comp, t))?));
-    }
-    let img = sheet::compose(&frames, width);
-    save(&img, out)?;
-    let list: Vec<String> = times.iter().map(|t| format!("{t:.2}")).collect();
-    println!("{}: frames at {}s", out.display(), list.join(", "));
-    Ok(())
-}
-
-fn check_time(comp: &spec::Comp, t: f64) -> Result<()> {
-    if !(t.is_finite() && t >= 0.0 && t <= comp.duration) {
-        bail!("time {t} is outside the video, which runs from 0 to {}s", comp.duration);
-    }
+    let middle = |i: u32| (f64::from(i) + 0.5) * comp.duration / f64::from(count);
+    let times = times.unwrap_or_else(|| (0..count).map(middle).collect());
+    let frames = times.iter().map(|&time| Ok((time, comp.frame_at(time)?))).collect::<Result<Vec<_>>>()?;
+    let images = frames.into_iter().map(|(time, frame)| Ok((time, render::still(&mut scene, frame)?)));
+    save(sheet::compose(&images.collect::<Result<Vec<_>>>()?, width), out)?;
+    let times: Vec<String> = times.iter().map(|time| format!("{time:.2}")).collect();
+    println!("{}: frames at {}s", out.display(), times.join(", "));
     Ok(())
 }
 
 /// Every audio file holds sound ffmpeg can read. Skipped, with a warning, when ffprobe isn't installed.
-fn check_audio(comp: &spec::Comp) -> Result<()> {
+fn check_audio(comp: &Comp) -> Result<()> {
     if comp.audio.is_empty() {
         return Ok(());
     }
@@ -279,150 +243,30 @@ fn check_audio(comp: &spec::Comp) -> Result<()> {
         eprintln!("warning: ffprobe isn't installed, so the audio files weren't checked");
         return Ok(());
     }
-    let mut errors = Vec::new();
-    for (i, a) in comp.audio.iter().enumerate() {
-        match video::has_audio(&a.src) {
-            Ok(true) => {}
-            Ok(false) => errors.push(format!("audio[{i}].src: {} has no audio stream", a.src.display())),
-            Err(e) => errors.push(format!("audio[{i}].src: {e:#}")),
-        }
-    }
+    let error = |(i, audio): (usize, &spec::Audio)| {
+        video::check_audio(&audio.src).err().map(|e| format!("audio[{i}].src: {e:#}"))
+    };
+    let errors: Vec<String> = comp.audio.iter().enumerate().filter_map(error).collect();
     if !errors.is_empty() {
         bail!("{}", errors.join("\n"));
     }
     Ok(())
 }
 
-fn time_to_frame(comp: &spec::Comp, t: f64) -> u32 {
-    ((t * comp.fps + 1e-6).floor() as i64).clamp(0, i64::from(comp.frames) - 1) as u32
+fn make_parent(path: &Path) -> Result<()> {
+    Ok(path.parent().map_or(Ok(()), std::fs::create_dir_all)?)
 }
 
-fn save(img: &image::RgbaImage, path: &Path) -> Result<()> {
-    if let Some(dir) = path.parent()
-        && !dir.as_os_str().is_empty()
-    {
-        std::fs::create_dir_all(dir)?;
-    }
-    let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("png").to_ascii_lowercase();
-    if ext == "jpg" || ext == "jpeg" {
-        let rgb = image::DynamicImage::ImageRgba8(img.clone()).to_rgb8();
-        let mut f = std::io::BufWriter::new(std::fs::File::create(path)?);
-        image::codecs::jpeg::JpegEncoder::new_with_quality(&mut f, 90).encode_image(&rgb)?;
+fn save(image: image::RgbaImage, path: &Path) -> Result<()> {
+    use image::codecs::{jpeg::JpegEncoder, png};
+    let mut file = Vec::new();
+    if ["jpg", "jpeg"].contains(&encode::extension(path).as_str()) {
+        let opaque = image::DynamicImage::ImageRgba8(image).to_rgb8();
+        opaque.write_with_encoder(JpegEncoder::new_with_quality(&mut file, 90))?;
     } else {
-        let f = std::io::BufWriter::new(std::fs::File::create(path)?);
-        let enc = image::codecs::png::PngEncoder::new_with_quality(
-            f,
-            image::codecs::png::CompressionType::Fast,
-            image::codecs::png::FilterType::Adaptive,
-        );
-        image::ImageEncoder::write_image(
-            enc,
-            img.as_raw(),
-            img.width(),
-            img.height(),
-            image::ExtendedColorType::Rgba8,
-        )?;
+        let (compression, filter) = (png::CompressionType::Fast, png::FilterType::Adaptive);
+        image.write_with_encoder(png::PngEncoder::new_with_quality(&mut file, compression, filter))?;
     }
-    Ok(())
-}
-
-/// Draw a frame and copy its converted pixels to a buffer.
-fn submit_frame(
-    scene: &mut Scene,
-    frame: u32,
-    converter: &Converter,
-    into: &wgpu::Buffer,
-) -> Result<Option<wgpu::SubmissionIndex>> {
-    let Frame { instances, ops } = scene.frame(frame)?;
-    let gpu = &mut scene.gpu;
-    gpu.write_instances(&instances);
-    let mut enc = gpu.device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
-    gpu.record(&mut enc, &scene.main, scene.comp.background, &ops);
-    gpu.convert(&mut enc, converter, frame, into);
-    Ok(gpu.queue.submit([enc.finish()]))
-}
-
-fn still(scene: &mut Scene, f: u32) -> Result<image::RgbaImage> {
-    let converter = scene.gpu.converter(&scene.main, PixelFormat::Rgba)?;
-    let buffer = converter.readback(&scene.gpu);
-    let idx = submit_frame(scene, f, &converter, &buffer)?;
-    let (tx, rx) = std::sync::mpsc::channel();
-    buffer.map_async(wgpu::MapMode::Read, .., move |r| {
-        let _ = tx.send(r);
-    });
-    scene.gpu.device.poll(wgpu::PollType::Wait { submission_index: idx, timeout: None })?;
-    rx.recv()
-        .map_err(|_| anyhow!("the GPU never returned the frame"))?
-        .map_err(|e| anyhow!("reading the frame back from the GPU failed: {e}"))?;
-    let data = buffer.get_mapped_range(..)?.to_vec();
-    Ok(image::RgbaImage::from_raw(scene.comp.width, scene.comp.height, data).unwrap())
-}
-
-/// Render every frame into ffmpeg's stdin (or nowhere, with no ffmpeg, to time rendering alone), keeping
-/// several frames in flight so the GPU, the copy back, and the encoder all work at once.
-fn render_video(scene: &mut Scene, mut child: Option<std::process::Child>, frames: std::ops::Range<u32>) -> Result<()> {
-    const RING: usize = 4;
-    let converter = scene.gpu.converter(&scene.main, PixelFormat::Yuv420)?;
-    let slots: Vec<wgpu::Buffer> = (0..RING).map(|_| converter.readback(&scene.gpu)).collect();
-
-    let mut stdin: Box<dyn Write + Send> = match child.as_mut() {
-        Some(c) => Box::new(c.stdin.take().unwrap()),
-        None => Box::new(std::io::sink()),
-    };
-    let mut stderr = child.as_mut().and_then(|c| c.stderr.take());
-    let err_thread = std::thread::spawn(move || {
-        let mut s = String::new();
-        if let Some(e) = stderr.as_mut() {
-            let _ = e.read_to_string(&mut s);
-        }
-        s
-    });
-    let (tx, rx) = sync_channel::<Vec<u8>>(RING);
-    let (back_tx, back_rx) = sync_channel::<Vec<u8>>(RING + 2);
-    let writer = std::thread::spawn(move || -> std::io::Result<()> {
-        for buf in rx {
-            stdin.write_all(&buf)?;
-            let _ = back_tx.try_send(buf);
-        }
-        Ok(())
-    });
-
-    let mut pending: VecDeque<(usize, Option<wgpu::SubmissionIndex>)> = VecDeque::new();
-    let drain = |scene: &Scene, pending: &mut VecDeque<(usize, Option<wgpu::SubmissionIndex>)>| -> Result<bool> {
-        let (slot, idx) = pending.pop_front().unwrap();
-        scene.gpu.device.poll(wgpu::PollType::Wait { submission_index: idx, timeout: None })?;
-        let mut buf = back_rx.try_recv().unwrap_or_else(|_| vec![0u8; slots[slot].size() as usize]);
-        buf.copy_from_slice(&slots[slot].get_mapped_range(..)?);
-        slots[slot].unmap();
-        Ok(tx.send(buf).is_ok())
-    };
-
-    let mut ok = true;
-    for f in frames {
-        let slot = f as usize % RING;
-        if pending.len() == RING {
-            ok = drain(scene, &mut pending)?;
-            if !ok {
-                break;
-            }
-        }
-        let idx = submit_frame(scene, f, &converter, &slots[slot])?;
-        slots[slot].map_async(wgpu::MapMode::Read, .., |_| {});
-        pending.push_back((slot, idx));
-    }
-    while ok && !pending.is_empty() {
-        ok = drain(scene, &mut pending)?;
-    }
-    drop(tx);
-    let wrote = writer.join().unwrap();
-    let status = match child.as_mut() {
-        Some(c) => Some(c.wait()?),
-        None => None,
-    };
-    let err = err_thread.join().unwrap_or_default();
-    if status.is_some_and(|s| !s.success()) || wrote.is_err() {
-        let err = err.trim();
-        bail!("ffmpeg failed: {}", if err.is_empty() { "it stopped without saying why" } else { err });
-    }
-    Ok(())
+    make_parent(path)?;
+    Ok(std::fs::write(path, file)?)
 }
