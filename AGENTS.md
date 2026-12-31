@@ -33,6 +33,7 @@ A CLI that renders video from a JSON spec as fast as the machine allows: GPU com
 ## Code
 
 - Clippy runs with `pedantic` (in `Cargo.toml`'s `[lints]`) and `-D warnings`. The three cast lints are allowed crate-wide: a renderer converts between floats and pixel integers on purpose, and `TryFrom` can't express a float-to-integer conversion. For anything else, fix the code; when a lint is wrong for one item, use `#[expect(lint, reason = "...")]` on that item.
+- The other lints in `Cargo.toml`, with their limits in `clippy.toml`, keep the code small and strict: every variant matched by name, no `unwrap`, `expect` or `panic!` outside tests, no discarded errors, and functions of at most 60 lines, 5 arguments, 4 levels of nesting and no `bool` parameters.
 - No `unsafe` (`unsafe_code = "forbid"`).
 - No comments, apart from `///` on public items (and the clap fields whose docs are `--help`) and a single-line `// WARNING:` for a hazard someone will step on again. Make the code explain itself with names, types and small functions; reasons go in the pull request.
 - Tests use the real thing: real renders, real ffmpeg. `deny.toml` bans mocking crates, and `clippy.toml` bans `std::thread::sleep`.

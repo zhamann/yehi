@@ -32,9 +32,8 @@ fn label(image: &mut RgbaImage, [left, top]: [u32; 2], text: &str, scale: u32) {
     };
     for y in 0..7 * scale {
         for x in 0..(bitmaps.len() as u32 * 4 + 1) * scale {
-            if let Some(pixel) = image.get_pixel_mut_checked(left + x, top + y) {
-                *pixel = if inked(x / scale, y / scale) == Some(true) { INK } else { LABEL };
-            }
+            let color = if inked(x / scale, y / scale) == Some(true) { INK } else { LABEL };
+            image.get_pixel_mut_checked(left + x, top + y).into_iter().for_each(|pixel| *pixel = color);
         }
     }
 }

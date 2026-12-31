@@ -412,18 +412,20 @@ impl Gpu {
             match op {
                 Op::Pass(draws) => self.pass(enc, target, clear.take(), draws),
                 Op::Isolate { target, ops } => self.record(enc, target, [0.0; 4], ops),
-                Op::CopyTo(backdrop) => {
-                    if clear.is_some() {
-                        self.pass(enc, target, clear.take(), &[]);
-                    }
-                    let (from, to) = (&target.texture.pixels, &backdrop.pixels);
-                    enc.copy_texture_to_texture(from.as_image_copy(), to.as_image_copy(), from.size());
-                }
+                Op::CopyTo(backdrop) => self.copy(enc, target, clear.take(), backdrop),
             }
         }
         if clear.is_some() {
             self.pass(enc, target, clear, &[]);
         }
+    }
+
+    fn copy(&self, enc: &mut wgpu::CommandEncoder, target: &Target, clear: Option<wgpu::Color>, to: &Texture) {
+        if clear.is_some() {
+            self.pass(enc, target, clear, &[]);
+        }
+        let (from, to) = (&target.texture.pixels, &to.pixels);
+        enc.copy_texture_to_texture(from.as_image_copy(), to.as_image_copy(), from.size());
     }
 
     fn pass(&self, enc: &mut wgpu::CommandEncoder, target: &Target, clear: Option<wgpu::Color>, draws: &[Draw]) {

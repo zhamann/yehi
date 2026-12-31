@@ -169,30 +169,33 @@ fn premultiply(mut px: Vec<u8>) -> Vec<u8> {
     px
 }
 
-fn mips(w: u32, h: u32, base: Vec<u8>) -> Vec<Vec<u8>> {
-    let mut out = vec![base];
-    let (mut w, mut h) = (w, h);
+fn mips(mut w: u32, mut h: u32, base: Vec<u8>) -> Vec<Vec<u8>> {
+    let (mut levels, mut level) = (Vec::new(), base);
     while w > 1 || h > 1 {
-        let (nw, nh) = ((w / 2).max(1), (h / 2).max(1));
-        let src = out.last().unwrap();
-        let mut dst = vec![0u8; (nw * nh * 4) as usize];
-        dst.par_chunks_mut((nw * 4) as usize).enumerate().for_each(|(y, row)| {
-            let y0 = (y as u32 * 2).min(h - 1);
-            let y1 = (y0 + 1).min(h - 1);
-            for x in 0..nw as usize {
-                let x0 = (x as u32 * 2).min(w - 1);
-                let x1 = (x0 + 1).min(w - 1);
-                for c in 0..4 {
-                    let s = |xx: u32, yy: u32| u32::from(src[((yy * w + xx) * 4) as usize + c]);
-                    row[x * 4 + c] = ((s(x0, y0) + s(x1, y0) + s(x0, y1) + s(x1, y1) + 2) / 4) as u8;
-                }
-            }
-        });
-        out.push(dst);
-        w = nw;
-        h = nh;
+        let half = halve(&level, w, h);
+        levels.push(std::mem::replace(&mut level, half));
+        (w, h) = ((w / 2).max(1), (h / 2).max(1));
     }
-    out
+    levels.push(level);
+    levels
+}
+
+fn halve(pixels: &[u8], w: u32, h: u32) -> Vec<u8> {
+    let (half_w, half_h) = ((w / 2).max(1), (h / 2).max(1));
+    let mut half = vec![0u8; (half_w * half_h * 4) as usize];
+    half.par_chunks_mut((half_w * 4) as usize).enumerate().for_each(|(y, row)| {
+        let y0 = (y as u32 * 2).min(h - 1);
+        let y1 = (y0 + 1).min(h - 1);
+        for (x, pixel) in (0..).zip(row.as_chunks_mut::<4>().0) {
+            let x0 = (x * 2).min(w - 1);
+            let x1 = (x0 + 1).min(w - 1);
+            for (channel, average) in pixel.iter_mut().enumerate() {
+                let at = |x: u32, y: u32| u32::from(pixels[((y * w + x) * 4) as usize + channel]);
+                *average = ((at(x0, y0) + at(x1, y0) + at(x0, y1) + at(x1, y1) + 2) / 4) as u8;
+            }
+        }
+    });
+    half
 }
 
 fn reads_backdrop(shader: &Shader) -> bool {
@@ -202,8 +205,8 @@ fn reads_backdrop(shader: &Shader) -> bool {
 fn needs_backdrop(layers: &[Layer]) -> bool {
     layers.iter().any(|l| match &l.kind {
         Kind::Shader(s) => reads_backdrop(s),
-        Kind::Group { layers, isolate: false, .. } => needs_backdrop(layers),
-        _ => false,
+        Kind::Group { layers, isolate, .. } => !isolate && needs_backdrop(layers),
+        Kind::Image(_) | Kind::Video(_) | Kind::Text { .. } | Kind::Rect(_) | Kind::Ellipse(_) => false,
     })
 }
 
@@ -217,7 +220,7 @@ fn image_paths<'a>(layers: &'a [Layer], paths: &mut Vec<&'a Path>) {
         match &layer.kind {
             Kind::Image(image) => paths.push(&image.src),
             Kind::Group { layers, .. } => image_paths(layers, paths),
-            _ => {}
+            Kind::Video(_) | Kind::Text { .. } | Kind::Rect(_) | Kind::Ellipse(_) | Kind::Shader(_) => {}
         }
     }
 }
