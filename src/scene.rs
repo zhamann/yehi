@@ -190,10 +190,10 @@ fn shader_source(s: &crate::spec::ShaderSpec) -> String {
         .replace("//OUTPUT", output)
 }
 
-fn const_size(v: Option<&crate::anim::AnimV2>, default: [f64; 2], what: &str) -> Result<[f64; 2]> {
+fn const_size(v: Option<&crate::anim::Pair>, default: [f64; 2], what: &str) -> Result<[f64; 2]> {
     match v {
         None => Ok(default),
-        Some(s) => s.constant().ok_or_else(|| anyhow!("{what}: `size` can't animate here")),
+        Some(s) => s.as_constant().ok_or_else(|| anyhow!("{what}: `size` can't animate here")),
     }
 }
 
@@ -341,7 +341,7 @@ impl<'a> Scene<'a> {
                         let track = t
                             .tracking
                             .as_ref()
-                            .map_or(0.0, |a| a.eval(&Vars { t: l.duration, dur: l.duration, ..Default::default() }));
+                            .map_or(0.0, |a| a.value(&Vars { t: l.duration, dur: l.duration, ..Default::default() }));
                         let (w, _) = layout.box_size((track * t.font_size) as f32);
                         if f64::from(w) > mw { mw / f64::from(w) } else { 1.0 }
                     }
@@ -459,8 +459,8 @@ impl<'a> Scene<'a> {
                 let gv = Vars { i: f64::from(g.index), n, ..*vars };
                 let off = gl.offset.as_ref().map_or([0.0, 0.0], |o| o.eval(&gv));
                 let gs = gl.scale.as_ref().map_or([1.0, 1.0], |s| s.eval(&gv));
-                let gr = gl.rotation.as_ref().map_or(0.0, |r| r.eval(&gv));
-                gop = gl.opacity.as_ref().map_or(1.0, |o| o.eval(&gv)).clamp(0.0, 1.0);
+                let gr = gl.rotation.as_ref().map_or(0.0, |r| r.value(&gv));
+                gop = gl.opacity.as_ref().map_or(1.0, |o| o.value(&gv)).clamp(0.0, 1.0);
                 let (cx, cy) = (gx + gw / 2.0, gy + gh / 2.0);
                 gaff = Aff::translate(cx + off[0], cy + off[1])
                     .then(Aff::rotate(gr))
@@ -500,7 +500,7 @@ impl<'a> Scene<'a> {
             i: 0.0,
             n: 0.0,
         };
-        let opacity = ctx.opacity * layer.opacity.as_ref().map_or(1.0, |a| a.eval(&vars)).clamp(0.0, 1.0);
+        let opacity = ctx.opacity * layer.opacity.as_ref().map_or(1.0, |a| a.value(&vars)).clamp(0.0, 1.0);
         if opacity <= 0.0 && !matches!(layer.kind, Kind::Shader(_)) {
             return Ok(());
         }
@@ -538,7 +538,7 @@ impl<'a> Scene<'a> {
             }
             (Kind::Rect { color, .. } | Kind::Ellipse { color, .. }, _) => {
                 let (shape, corner) = match &layer.kind {
-                    Kind::Rect { radius, .. } => (2, radius.as_ref().map_or(0.0, |r| r.eval(&vars))),
+                    Kind::Rect { radius, .. } => (2, radius.as_ref().map_or(0.0, |r| r.value(&vars))),
                     _ => (3, 0.0),
                 };
                 let color = premul(color.eval(&vars), opacity);
@@ -699,7 +699,7 @@ fn local_transform(layer: &Layer, vars: &Vars, parent: [f64; 2], size: [f64; 2],
     let anchor = layer.anchor.as_ref().map_or([0.5, 0.5], |a| a.eval(vars));
     let pos = layer.position.as_ref().map_or([parent[0] / 2.0, parent[1] / 2.0], |p| p.eval(vars));
     let sc = layer.scale.as_ref().map_or([1.0, 1.0], |s| s.eval(vars));
-    let rot = layer.rotation.as_ref().map_or(0.0, |r| r.eval(vars));
+    let rot = layer.rotation.as_ref().map_or(0.0, |r| r.value(vars));
     Aff::translate(pos[0], pos[1])
         .then(Aff::rotate(rot))
         .then(Aff::scale(sc[0] * extra_scale, sc[1] * extra_scale))
@@ -711,7 +711,7 @@ fn layer_clip(layer: &Layer, ctx: &Ctx, vars: &Vars) -> Option<Clip> {
         Some(c) => ctx
             .aff
             .inverse()
-            .map(|inv| Clip { inv, rect: [c[0].eval(vars), c[1].eval(vars), c[2].eval(vars), c[3].eval(vars)] }),
+            .map(|inv| Clip { inv, rect: [c[0].value(vars), c[1].value(vars), c[2].value(vars), c[3].value(vars)] }),
         None => ctx.clip,
     }
 }
@@ -731,7 +731,7 @@ fn layer_box(layer: &Layer, res: &Res, vars: &Vars, parent: [f64; 2]) -> Result<
         }
         (Kind::Text(ts), Res::Text { layout, fit }) => {
             extra_scale = *fit;
-            text_track = ts.tracking.as_ref().map_or(0.0, |a| a.eval(vars)) * ts.font_size;
+            text_track = ts.tracking.as_ref().map_or(0.0, |a| a.value(vars)) * ts.font_size;
             let (bw, bh) = layout.box_size(text_track as f32);
             [f64::from(bw), f64::from(bh)]
         }
@@ -759,7 +759,7 @@ fn reveal_params(reveal: &crate::spec::Reveal, size: [f64; 2], aff: &Aff, vars: 
     let pmax = proj.iter().copied().fold(f64::MIN, f64::max);
     let pixel = 1.0 / aff.det().abs().sqrt().max(1e-9);
     let soft = reveal.softness.max(pixel);
-    let progress = reveal.progress.eval(vars).clamp(0.0, 1.0);
+    let progress = reveal.progress.value(vars).clamp(0.0, 1.0);
     [cos as f32, sin as f32, (pmin + progress * (pmax - pmin + soft)) as f32, soft as f32]
 }
 
@@ -805,10 +805,10 @@ fn shader_uniforms(
     for (k, (_, p)) in params.iter().enumerate() {
         let base = 20 + k * 4;
         match p {
-            ParamValue::F(a) => u[base] = a.eval(vars) as f32,
+            ParamValue::F(a) => u[base] = a.value(vars) as f32,
             ParamValue::V(c) => {
                 for (j, a) in c.iter().enumerate() {
-                    u[base + j] = a.eval(vars) as f32;
+                    u[base + j] = a.value(vars) as f32;
                 }
             }
         }

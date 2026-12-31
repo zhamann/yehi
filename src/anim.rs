@@ -1,24 +1,36 @@
-use crate::expr::{self, Expr, Vars};
-use anyhow::{Result, anyhow, bail};
+use crate::expr::{EASINGS, Expr, Scope, Vars, named};
+use anyhow::{Context, Result, anyhow, bail};
+use serde::de::Error as _;
 use serde::{Deserialize, Deserializer};
 use serde_json::Value;
 
-#[derive(Clone, Debug)]
-pub enum Ease {
-    Named(String),
+#[derive(Clone, Copy, Debug)]
+enum Ease {
+    Curve(fn(f64) -> f64),
     Bezier([f64; 4]),
-    Hold,
 }
 
 impl Ease {
-    fn apply(&self, x: f64) -> f64 {
+    fn apply(self, x: f64) -> f64 {
         match self {
-            Ease::Named(n) => expr::ease(n, x).unwrap_or(x),
-            Ease::Bezier(b) => cubic_bezier(*b, x),
-            Ease::Hold => 0.0,
+            Ease::Curve(f) => f(x),
+            Ease::Bezier(points) => cubic_bezier(points, x),
         }
     }
 }
+
+impl<'de> Deserialize<'de> for Ease {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let value = Value::deserialize(d)?;
+        let curve = value.as_str().and_then(|name| if name == "hold" { Some(HOLD) } else { named(EASINGS, name) });
+        curve.map(Ease::Curve).or_else(|| <[f64; 4]>::deserialize(&value).ok().map(Ease::Bezier)).ok_or_else(|| {
+            let names: Vec<&str> = EASINGS.iter().map(|(name, _)| *name).collect();
+            D::Error::custom(format!("unknown ease {value}; use hold, {}, or [x1, y1, x2, y2]", names.join(", ")))
+        })
+    }
+}
+
+const HOLD: fn(f64) -> f64 = |_| 0.0;
 
 fn cubic_bezier([x1, y1, x2, y2]: [f64; 4], x: f64) -> f64 {
     let x = x.clamp(0.0, 1.0);
@@ -43,240 +55,162 @@ fn cubic_bezier([x1, y1, x2, y2]: [f64; 4], x: f64) -> f64 {
     bez(y1, y2, s)
 }
 
-#[derive(Clone, Debug)]
-pub struct Key {
-    pub t: f64,
-    pub v: f64,
-    pub ease: Ease,
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct KeyJson {
+    t: f64,
+    v: Value,
+    ease: Option<Ease>,
 }
 
 #[derive(Clone, Debug)]
-pub enum AnimF {
-    Const(f64),
+struct Key {
+    t: f64,
+    v: f64,
+    ease: Ease,
+}
+
+#[derive(Clone, Debug)]
+enum Track {
     Expr(Expr),
     Keys(Vec<Key>),
 }
 
-impl AnimF {
-    pub fn eval(&self, v: &Vars) -> f64 {
+impl Track {
+    fn eval(&self, v: &Vars) -> f64 {
         match self {
-            AnimF::Const(x) => *x,
-            AnimF::Expr(e) => e.eval(v),
-            AnimF::Keys(k) => eval_keys(k, v.t),
+            Track::Expr(e) => e.eval(v),
+            Track::Keys(keys) => eval_keys(keys, v.t),
         }
-    }
-    pub fn constant(&self) -> Option<f64> {
-        match self {
-            AnimF::Const(x) => Some(*x),
-            _ => None,
-        }
-    }
-    /// Whether it reads `i` or `n`, the glyph index and count.
-    pub fn reads_glyph_vars(&self) -> bool {
-        matches!(self, AnimF::Expr(e) if e.reads_glyph_vars())
     }
 }
 
 fn eval_keys(keys: &[Key], t: f64) -> f64 {
-    if t <= keys[0].t {
-        return keys[0].v;
+    let mut from = &keys[0];
+    if t <= from.t {
+        return from.v;
     }
-    for pair in keys.windows(2) {
-        let (from, to) = (&pair[0], &pair[1]);
+    for to in &keys[1..] {
         if t < to.t {
-            let span = to.t - from.t;
-            let progress = if span > 0.0 { (t - from.t) / span } else { 1.0 };
-            return from.v + (to.v - from.v) * to.ease.apply(progress);
+            return from.v + (to.v - from.v) * to.ease.apply((t - from.t) / (to.t - from.t));
         }
+        from = to;
     }
-    keys[keys.len() - 1].v
+    from.v
 }
 
-fn parse_ease(v: Option<&Value>) -> Result<Ease> {
-    match v {
-        None | Some(Value::Null) => Ok(Ease::Named("linear".into())),
-        Some(Value::String(s)) if s == "hold" => Ok(Ease::Hold),
-        Some(Value::String(s)) if expr::is_ease_name(s) => Ok(Ease::Named(s.clone())),
-        Some(Value::String(s)) => bail!(
-            "unknown ease `{s}`; use hold, linear, inSine/outSine/inOutSine, inQuad.., inCubic.., inQuart.., \
-             inExpo.., inBack.., outElastic, outBounce, or [x1, y1, x2, y2]"
-        ),
-        Some(Value::Array(a)) if a.len() == 4 && a.iter().all(Value::is_number) => {
-            let b: Vec<f64> = a.iter().map(|x| x.as_f64().unwrap()).collect();
-            Ok(Ease::Bezier([b[0], b[1], b[2], b[3]]))
-        }
-        Some(other) => bail!("ease must be a name or [x1, y1, x2, y2], got {other}"),
-    }
-}
-
-fn is_keyframes(v: &Value) -> bool {
-    matches!(v, Value::Array(a) if !a.is_empty() && a.iter().all(|k| k.get("t").is_some()))
-}
-
-fn parse_keys(v: &Value, width: usize, split: &dyn Fn(&Value) -> Result<Vec<f64>>) -> Result<Vec<Vec<Key>>> {
-    let arr = v.as_array().unwrap();
-    let mut out = vec![Vec::new(); width];
-    let mut last = f64::NEG_INFINITY;
-    for (i, k) in arr.iter().enumerate() {
-        let obj = k.as_object().ok_or_else(|| anyhow!("keyframe {i} must be an object like {{\"t\": 0, \"v\": 1}}"))?;
-        for key in obj.keys() {
-            if !matches!(key.as_str(), "t" | "v" | "ease") {
-                bail!("keyframe {i} has unknown field `{key}`; keyframes take t, v and ease");
-            }
-        }
-        let t = obj["t"].as_f64().ok_or_else(|| anyhow!("keyframe {i}: `t` must be a number of seconds"))?;
-        if t < last {
-            bail!("keyframe {i}: times must be in order ({t} comes after {last})");
-        }
-        last = t;
-        let val = obj.get("v").ok_or_else(|| anyhow!("keyframe {i} needs a value `v`"))?;
-        let comps = split(val).map_err(|e| anyhow!("keyframe {i}: {e}"))?;
-        let ease = parse_ease(obj.get("ease")).map_err(|e| anyhow!("keyframe {i}: {e}"))?;
-        for (c, x) in comps.into_iter().enumerate() {
-            out[c].push(Key { t, v: x, ease: ease.clone() });
-        }
-    }
-    Ok(out)
-}
-
-impl AnimF {
-    pub fn from_value(v: &Value) -> Result<AnimF> {
-        match v {
-            Value::Number(n) => Ok(AnimF::Const(n.as_f64().unwrap())),
-            Value::String(s) => {
-                let e = Expr::parse(s)?;
-                Ok(match e.constant() {
-                    Some(c) => AnimF::Const(c),
-                    None => AnimF::Expr(e),
-                })
-            }
-            v if is_keyframes(v) => {
-                let mut k = parse_keys(v, 1, &|x| {
-                    x.as_f64().map(|f| vec![f]).ok_or_else(|| anyhow!("`v` must be a number, got {x}"))
-                })?;
-                Ok(AnimF::Keys(k.remove(0)))
-            }
-            other => {
-                bail!("expected a number, an expression string, or keyframes [{{\"t\":..,\"v\":..}}], got {other}")
-            }
-        }
-    }
-}
-
-impl<'de> Deserialize<'de> for AnimF {
-    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        let v = Value::deserialize(d)?;
-        AnimF::from_value(&v).map_err(serde::de::Error::custom)
-    }
-}
-
-/// A 2D value: [x, y] where each part animates on its own, or keyframes of [x, y] pairs.
-/// A single number sets both (used for scale).
+/// A value of `N` numbers that can animate, each part on its own or all together in keyframes.
 #[derive(Clone, Debug)]
-pub struct AnimV2(pub [AnimF; 2]);
+pub struct Anim<const N: usize>([Track; N]);
 
-impl AnimV2 {
-    pub fn eval(&self, v: &Vars) -> [f64; 2] {
-        [self.0[0].eval(v), self.0[1].eval(v)]
-    }
-    pub fn constant(&self) -> Option<[f64; 2]> {
-        Some([self.0[0].constant()?, self.0[1].constant()?])
-    }
-    pub fn reads_glyph_vars(&self) -> bool {
-        self.0.iter().any(AnimF::reads_glyph_vars)
+pub type Scalar = Anim<1>;
+/// `[x, y]`. A single number or expression sets both.
+pub type Pair = Anim<2>;
+/// "#rgb", "#rgba", "#rrggbb", "#rrggbbaa", or `[r, g, b, a?]` with parts from 0 to 1.
+pub type Color = Anim<4>;
+
+impl Scalar {
+    pub fn value(&self, v: &Vars) -> f64 {
+        self.0[0].eval(v)
     }
 }
 
-impl<'de> Deserialize<'de> for AnimV2 {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let v = Value::deserialize(deserializer)?;
-        let parse = || -> Result<AnimV2> {
-            if is_keyframes(&v) {
-                let mut keys = parse_keys(&v, 2, &|x| match x {
-                    Value::Array(a) if a.len() == 2 && a.iter().all(Value::is_number) => {
-                        Ok(a.iter().map(|n| n.as_f64().unwrap()).collect())
-                    }
-                    Value::Number(n) => Ok(vec![n.as_f64().unwrap(); 2]),
-                    _ => bail!("`v` must be [x, y], got {x}"),
-                })?;
-                let y = keys.pop().unwrap();
-                let x = keys.pop().unwrap();
-                return Ok(AnimV2([AnimF::Keys(x), AnimF::Keys(y)]));
+impl<const N: usize> Anim<N> {
+    const EXPECTED: &str = match N {
+        1 => "a number, an expression string, or keyframes [{\"t\":..,\"v\":..}]",
+        2 => "[x, y], one number or expression for both, or keyframes [{\"t\":..,\"v\":[x, y]}]",
+        _ => "a color like \"#ff8800\", [r, g, b, a] in 0..1, or keyframes [{\"t\":..,\"v\":\"#ff8800\"}]",
+    };
+
+    pub fn constant(parts: [f64; N]) -> Self {
+        Anim(parts.map(|x| Track::Expr(Expr::Num(x))))
+    }
+
+    pub fn eval(&self, v: &Vars) -> [f64; N] {
+        self.0.each_ref().map(|track| track.eval(v))
+    }
+
+    /// The value, if it never changes.
+    pub fn as_constant(&self) -> Option<[f64; N]> {
+        self.0.iter().all(|track| matches!(track, Track::Expr(Expr::Num(_)))).then(|| self.eval(&Vars::default()))
+    }
+
+    pub fn parse(value: &Value, scope: Scope) -> Result<Self> {
+        if let Some(keys) = value.as_array().filter(|a| !a.is_empty() && a.iter().all(|k| k.get("t").is_some())) {
+            return Self::from_keyframes(keys);
+        }
+        let part = |v: &Value| Scalar::parse(v, scope).map(|Anim([track])| track);
+        let tracks = match (N, value) {
+            (4, Value::String(hex)) => return Ok(Self::constant(sized(&parse_hex(hex)?)?)),
+            (1, Value::Number(_)) => vec![Track::Expr(Expr::Num(f64::deserialize(value)?))],
+            (1, Value::String(src)) => vec![Track::Expr(Expr::parse(src, scope)?)],
+            (2, Value::Number(_) | Value::String(_)) => vec![part(value)?; 2],
+            (2 | 4, Value::Array(parts)) => {
+                let opaque = Value::from(1);
+                let alpha = (N == 4 && parts.len() == 3).then_some(&opaque);
+                parts.iter().chain(alpha).map(part).collect::<Result<_>>()?
             }
-            match &v {
-                Value::Array(a) if a.len() == 2 => Ok(AnimV2([AnimF::from_value(&a[0])?, AnimF::from_value(&a[1])?])),
-                Value::Number(_) | Value::String(_) => {
-                    let f = AnimF::from_value(&v)?;
-                    Ok(AnimV2([f.clone(), f]))
-                }
-                _ => bail!("expected [x, y], got {v}"),
-            }
+            _ => vec![],
         };
-        parse().map_err(serde::de::Error::custom)
+        tracks.try_into().map(Anim).or_else(|_| bail!("expected {}, got {value}", Self::EXPECTED))
     }
-}
 
-/// A color: "#rgb", "#rrggbb", "#rrggbbaa", [r, g, b, a?] with 0..1 parts that can animate,
-/// or keyframes of colors.
-#[derive(Clone, Debug)]
-pub struct AnimColor(pub [AnimF; 4]);
-
-pub fn parse_hex(s: &str) -> Result<[f64; 4]> {
-    let h = s.strip_prefix('#').ok_or_else(|| anyhow!("color `{s}` must start with #"))?;
-    let digits: Vec<u8> = h
-        .chars()
-        .map(|c| c.to_digit(16).map(|d| d as u8))
-        .collect::<Option<_>>()
-        .ok_or_else(|| anyhow!("color `{s}` has a non-hex digit"))?;
-    let px = |a: u8, b: u8| f64::from(a * 16 + b) / 255.0;
-    Ok(match digits.len() {
-        3 => [px(digits[0], digits[0]), px(digits[1], digits[1]), px(digits[2], digits[2]), 1.0],
-        4 => [px(digits[0], digits[0]), px(digits[1], digits[1]), px(digits[2], digits[2]), px(digits[3], digits[3])],
-        6 => [px(digits[0], digits[1]), px(digits[2], digits[3]), px(digits[4], digits[5]), 1.0],
-        8 => [px(digits[0], digits[1]), px(digits[2], digits[3]), px(digits[4], digits[5]), px(digits[6], digits[7])],
-        _ => bail!("color `{s}` must be #rgb, #rgba, #rrggbb or #rrggbbaa"),
-    })
-}
-
-impl AnimColor {
-    pub fn constant_rgba(c: [f64; 4]) -> AnimColor {
-        AnimColor(c.map(AnimF::Const))
-    }
-    pub fn eval(&self, v: &Vars) -> [f64; 4] {
-        [self.0[0].eval(v), self.0[1].eval(v), self.0[2].eval(v), self.0[3].eval(v)]
-    }
-    pub fn reads_glyph_vars(&self) -> bool {
-        self.0.iter().any(AnimF::reads_glyph_vars)
-    }
-    pub fn from_value(v: &Value) -> Result<AnimColor> {
-        if is_keyframes(v) {
-            let k = parse_keys(v, 4, &|x| match x {
-                Value::String(s) => Ok(parse_hex(s)?.to_vec()),
-                _ => bail!("`v` must be a color like \"#ff8800\", got {x}"),
-            })?;
-            let mut it = k.into_iter().map(AnimF::Keys);
-            return Ok(AnimColor([it.next().unwrap(), it.next().unwrap(), it.next().unwrap(), it.next().unwrap()]));
-        }
-        match v {
-            Value::String(s) => Ok(AnimColor::constant_rgba(parse_hex(s)?)),
-            Value::Array(a) if a.len() == 3 || a.len() == 4 => {
-                let mut parts: Vec<AnimF> = a.iter().map(AnimF::from_value).collect::<Result<_>>()?;
-                if parts.len() == 3 {
-                    parts.push(AnimF::Const(1.0));
-                }
-                let mut it = parts.into_iter();
-                Ok(AnimColor([it.next().unwrap(), it.next().unwrap(), it.next().unwrap(), it.next().unwrap()]))
+    fn from_keyframes(items: &[Value]) -> Result<Self> {
+        let mut tracks = [const { Vec::new() }; N];
+        let mut last = f64::NEG_INFINITY;
+        for (i, item) in items.iter().enumerate() {
+            let KeyJson { t, v, ease } = KeyJson::deserialize(item).map_err(|e| anyhow!("keyframe {i}: {e}"))?;
+            if t < last {
+                bail!("keyframe {i}: times must be in order ({t} comes after {last})");
             }
-            _ => bail!("expected a color like \"#ff8800\" or [r, g, b, a] in 0..1, got {v}"),
+            last = t;
+            let ease = ease.unwrap_or(Ease::Curve(|x| x));
+            let parts = Self::keyframe_value(&v).map_err(|e| anyhow!("keyframe {i}: {e}"))?;
+            for (track, v) in tracks.iter_mut().zip(parts) {
+                track.push(Key { t, v, ease });
+            }
+        }
+        Ok(Anim(tracks.map(Track::Keys)))
+    }
+
+    fn keyframe_value(value: &Value) -> Result<[f64; N]> {
+        match (N, value) {
+            (4, Value::String(hex)) => sized(&parse_hex(hex)?),
+            (1 | 2, Value::Number(_)) => Ok([f64::deserialize(value)?; N]),
+            (2, Value::Array(_)) => sized(&Vec::<f64>::deserialize(value)?),
+            _ => bail!("expected `v` as in {}, got {value}", Self::EXPECTED),
         }
     }
 }
 
-impl<'de> Deserialize<'de> for AnimColor {
+fn sized<const N: usize>(parts: &[f64]) -> Result<[f64; N]> {
+    parts.try_into().ok().with_context(|| format!("expected {N} numbers, got {}", parts.len()))
+}
+
+impl<'de, const N: usize> Deserialize<'de> for Anim<N> {
     fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        let v = Value::deserialize(d)?;
-        AnimColor::from_value(&v).map_err(serde::de::Error::custom)
+        Self::parse(&Value::deserialize(d)?, Scope::Layer).map_err(D::Error::custom)
     }
+}
+
+/// For a field of a text layer's `glyphs`, where expressions can also read `i` and `n`.
+pub fn in_glyphs<'de, D: Deserializer<'de>, const N: usize>(d: D) -> Result<Option<Anim<N>>, D::Error> {
+    let value = Option::<Value>::deserialize(d)?;
+    value.map(|v| Anim::parse(&v, Scope::Glyph)).transpose().map_err(D::Error::custom)
+}
+
+pub fn parse_hex(color: &str) -> Result<[f64; 4]> {
+    let hex = color.strip_prefix('#').ok_or_else(|| anyhow!("color `{color}` must start with #"))?;
+    let digits: Option<Vec<u32>> = hex.chars().map(|c| c.to_digit(16)).collect();
+    let digits = digits.ok_or_else(|| anyhow!("color `{color}` has a non-hex digit"))?;
+    let channel = |high: u32, low: u32| f64::from(high * 16 + low) / 255.0;
+    Ok(match digits[..] {
+        [r, g, b] => [channel(r, r), channel(g, g), channel(b, b), 1.0],
+        [r, g, b, a] => [channel(r, r), channel(g, g), channel(b, b), channel(a, a)],
+        [r, r2, g, g2, b, b2] => [channel(r, r2), channel(g, g2), channel(b, b2), 1.0],
+        [r, r2, g, g2, b, b2, a, a2] => [channel(r, r2), channel(g, g2), channel(b, b2), channel(a, a2)],
+        _ => bail!("color `{color}` must be #rgb, #rgba, #rrggbb or #rrggbbaa"),
+    })
 }
 
 #[cfg(test)]
@@ -284,14 +218,17 @@ mod tests {
     use super::*;
     use serde_json::json;
 
-    fn at(a: &AnimF, t: f64) -> f64 {
-        a.eval(&Vars { t, ..Default::default() })
+    fn scalar(v: &Value) -> Result<Scalar> {
+        Scalar::parse(v, Scope::Layer)
+    }
+
+    fn at(a: &Scalar, t: f64) -> f64 {
+        a.value(&Vars { t, ..Default::default() })
     }
 
     #[test]
     fn keyframes_interpolate_and_hold() {
-        let a =
-            AnimF::from_value(&json!([{"t": 1, "v": 0}, {"t": 2, "v": 10}, {"t": 3, "v": 0, "ease": "hold"}])).unwrap();
+        let a = scalar(&json!([{"t": 1, "v": 0}, {"t": 2, "v": 10}, {"t": 3, "v": 0, "ease": "hold"}])).unwrap();
         assert_eq!(at(&a, 0.0), 0.0);
         assert_eq!(at(&a, 1.5), 5.0);
         assert_eq!(at(&a, 2.5), 10.0);
@@ -300,19 +237,19 @@ mod tests {
 
     #[test]
     fn eased_and_bezier_keys() {
-        let a = AnimF::from_value(&json!([{"t": 0, "v": 0}, {"t": 1, "v": 1, "ease": "outExpo"}])).unwrap();
+        let a = scalar(&json!([{"t": 0, "v": 0}, {"t": 1, "v": 1, "ease": "outExpo"}])).unwrap();
         assert!(at(&a, 0.5) > 0.9);
-        let b = AnimF::from_value(&json!([{"t": 0, "v": 0}, {"t": 1, "v": 1, "ease": [0.42, 0, 0.58, 1]}])).unwrap();
+        let b = scalar(&json!([{"t": 0, "v": 0}, {"t": 1, "v": 1, "ease": [0.42, 0, 0.58, 1]}])).unwrap();
         assert!((at(&b, 0.5) - 0.5).abs() < 1e-3);
     }
 
     #[test]
     fn vectors_and_colors() {
-        let v: AnimV2 = serde_json::from_value(json!([{"t": 0, "v": [0, 10]}, {"t": 1, "v": [10, 20]}])).unwrap();
+        let v: Pair = serde_json::from_value(json!([{"t": 0, "v": [0, 10]}, {"t": 1, "v": [10, 20]}])).unwrap();
         assert_eq!(v.eval(&Vars { t: 0.5, ..Default::default() }), [5.0, 15.0]);
-        let mixed: AnimV2 = serde_json::from_value(json!([540, "960 + t * 10"])).unwrap();
+        let mixed: Pair = serde_json::from_value(json!([540, "960 + t * 10"])).unwrap();
         assert_eq!(mixed.eval(&Vars { t: 1.0, ..Default::default() }), [540.0, 970.0]);
-        let c: AnimColor = serde_json::from_value(json!("#ff000080")).unwrap();
+        let c: Color = serde_json::from_value(json!("#ff000080")).unwrap();
         let rgba = c.eval(&Vars::default());
         assert_eq!(rgba[0], 1.0);
         assert!((rgba[3] - 128.0 / 255.0).abs() < 1e-9);
@@ -320,9 +257,9 @@ mod tests {
 
     #[test]
     fn bad_values_explain_themselves() {
-        let e = AnimF::from_value(&json!([{"t": 1, "v": 0}, {"t": 0, "v": 1}])).unwrap_err();
+        let e = scalar(&json!([{"t": 1, "v": 0}, {"t": 0, "v": 1}])).unwrap_err();
         assert!(e.to_string().contains("in order"));
-        let e = AnimF::from_value(&json!([{"t": 0, "v": 0, "ease": "bouncy"}])).unwrap_err();
+        let e = scalar(&json!([{"t": 0, "v": 0, "ease": "bouncy"}])).unwrap_err();
         assert!(e.to_string().contains("unknown ease"));
     }
 }

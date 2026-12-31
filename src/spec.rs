@@ -1,4 +1,5 @@
-use crate::anim::{AnimColor, AnimF, AnimV2, parse_hex};
+use crate::anim::{Color, Pair, Scalar, in_glyphs, parse_hex};
+use crate::expr::Scope;
 use anyhow::{Context, Result, anyhow, bail};
 use serde::Deserialize;
 use serde_json::Value;
@@ -59,19 +60,19 @@ struct LayerJson {
     start: Option<f64>,
     duration: Option<f64>,
     end: Option<f64>,
-    position: Option<AnimV2>,
-    anchor: Option<AnimV2>,
-    scale: Option<AnimV2>,
-    rotation: Option<AnimF>,
-    opacity: Option<AnimF>,
+    position: Option<Pair>,
+    anchor: Option<Pair>,
+    scale: Option<Pair>,
+    rotation: Option<Scalar>,
+    opacity: Option<Scalar>,
     blend: Option<String>,
     clip: Option<Value>,
     reveal: Option<RevealJson>,
     mask: Option<MaskJson>,
-    size: Option<AnimV2>,
+    size: Option<Pair>,
     src: Option<String>,
     fit: Option<String>,
-    tint: Option<AnimColor>,
+    tint: Option<Color>,
     trim: Option<f64>,
     #[serde(rename = "loop")]
     looped: Option<bool>,
@@ -82,16 +83,16 @@ struct LayerJson {
     font_size: Option<f64>,
     font_weight: Option<u16>,
     font_style: Option<String>,
-    color: Option<AnimColor>,
-    tracking: Option<AnimF>,
+    color: Option<Color>,
+    tracking: Option<Scalar>,
     line_height: Option<f64>,
     align: Option<String>,
     max_width: Option<f64>,
     #[serde(rename = "box")]
     text_box: Option<String>,
-    glyphs: Option<GlyphsJson>,
+    glyphs: Option<Glyphs>,
     oversample: Option<f64>,
-    radius: Option<AnimF>,
+    radius: Option<Scalar>,
     code: Option<String>,
     effect: Option<String>,
     params: Option<BTreeMap<String, Value>>,
@@ -102,7 +103,7 @@ struct LayerJson {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RevealJson {
-    progress: AnimF,
+    progress: Scalar,
     #[serde(default)]
     angle: Option<f64>,
     #[serde(default)]
@@ -121,11 +122,15 @@ struct MaskJson {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct GlyphsJson {
-    offset: Option<AnimV2>,
-    opacity: Option<AnimF>,
-    scale: Option<AnimV2>,
-    rotation: Option<AnimF>,
+pub struct Glyphs {
+    #[serde(default, deserialize_with = "in_glyphs")]
+    pub offset: Option<Pair>,
+    #[serde(default, deserialize_with = "in_glyphs")]
+    pub opacity: Option<Scalar>,
+    #[serde(default, deserialize_with = "in_glyphs")]
+    pub scale: Option<Pair>,
+    #[serde(default, deserialize_with = "in_glyphs")]
+    pub rotation: Option<Scalar>,
 }
 
 pub struct Comp {
@@ -184,7 +189,7 @@ pub enum MaskMode {
 }
 
 pub struct Reveal {
-    pub progress: AnimF,
+    pub progress: Scalar,
     pub angle: f64,
     pub softness: f64,
 }
@@ -195,25 +200,18 @@ pub struct Mask {
     pub rect: Option<[f64; 4]>,
 }
 
-pub struct Glyphs {
-    pub offset: Option<AnimV2>,
-    pub opacity: Option<AnimF>,
-    pub scale: Option<AnimV2>,
-    pub rotation: Option<AnimF>,
-}
-
 pub struct Layer {
     pub id: usize,
     pub path: String,
     pub start: f64,
     pub duration: f64,
-    pub position: Option<AnimV2>,
-    pub anchor: Option<AnimV2>,
-    pub scale: Option<AnimV2>,
-    pub rotation: Option<AnimF>,
-    pub opacity: Option<AnimF>,
+    pub position: Option<Pair>,
+    pub anchor: Option<Pair>,
+    pub scale: Option<Pair>,
+    pub rotation: Option<Scalar>,
+    pub opacity: Option<Scalar>,
     pub blend: Option<Blend>,
-    pub clip: Option<[AnimF; 4]>,
+    pub clip: Option<[Scalar; 4]>,
     pub reveal: Option<Reveal>,
     pub mask: Option<Mask>,
     pub kind: Kind,
@@ -222,15 +220,15 @@ pub struct Layer {
 pub enum Kind {
     Image {
         src: PathBuf,
-        size: Option<AnimV2>,
+        size: Option<Pair>,
         fit: Fit,
-        tint: Option<AnimColor>,
+        tint: Option<Color>,
     },
     Video {
         src: PathBuf,
-        size: Option<AnimV2>,
+        size: Option<Pair>,
         fit: Fit,
-        tint: Option<AnimColor>,
+        tint: Option<Color>,
         trim: f64,
         looped: bool,
         volume: f64,
@@ -238,18 +236,18 @@ pub enum Kind {
     },
     Text(Box<TextSpec>),
     Rect {
-        size: AnimV2,
-        color: AnimColor,
-        radius: Option<AnimF>,
+        size: Pair,
+        color: Color,
+        radius: Option<Scalar>,
     },
     Ellipse {
-        size: AnimV2,
-        color: AnimColor,
+        size: Pair,
+        color: Color,
     },
     Shader(Box<ShaderSpec>),
     Group {
         layers: Vec<Layer>,
-        size: Option<AnimV2>,
+        size: Option<Pair>,
         isolate: bool,
     },
 }
@@ -258,8 +256,8 @@ pub struct TextSpec {
     pub text: String,
     pub font: FontRef,
     pub font_size: f64,
-    pub color: AnimColor,
-    pub tracking: Option<AnimF>,
+    pub color: Color,
+    pub tracking: Option<Scalar>,
     pub line_height: f64,
     pub align: Align,
     pub max_width: Option<f64>,
@@ -275,15 +273,15 @@ pub enum FontRef {
 }
 
 pub enum ParamValue {
-    F(AnimF),
-    V(Vec<AnimF>),
+    F(Scalar),
+    V(Vec<Scalar>),
 }
 
 pub struct ShaderSpec {
     pub code: String,
     pub premultiplied: bool,
     pub params: Vec<(String, ParamValue)>,
-    pub size: Option<AnimV2>,
+    pub size: Option<Pair>,
 }
 
 pub fn load(path: &Path) -> Result<Comp> {
@@ -530,19 +528,19 @@ impl Builder {
                     text,
                     font,
                     font_size: l.font_size.unwrap_or(48.0),
-                    color: l.color.take().unwrap_or_else(|| AnimColor::constant_rgba([1.0; 4])),
+                    color: l.color.take().unwrap_or_else(|| Color::constant([1.0; 4])),
                     tracking: l.tracking.take(),
                     line_height: l.line_height.unwrap_or(1.2),
                     align,
                     max_width: l.max_width,
                     ink_box,
-                    glyphs: l.glyphs.take().map(Glyphs::from),
+                    glyphs: l.glyphs.take(),
                     oversample: parse_oversample(l.oversample)?,
                 }))
             }
             "rect" | "ellipse" => {
                 let size = l.size.take().ok_or_else(|| anyhow!("a {kind} layer needs `size`: [width, height]"))?;
-                let color = l.color.take().unwrap_or_else(|| AnimColor::constant_rgba([1.0; 4]));
+                let color = l.color.take().unwrap_or_else(|| Color::constant([1.0; 4]));
                 if kind == "rect" {
                     Kind::Rect { size, color, radius: l.radius.take() }
                 } else {
@@ -638,17 +636,11 @@ fn parse_oversample(oversample: Option<f64>) -> Result<f64> {
     }
 }
 
-impl From<GlyphsJson> for Glyphs {
-    fn from(g: GlyphsJson) -> Glyphs {
-        Glyphs { offset: g.offset, opacity: g.opacity, scale: g.scale, rotation: g.rotation }
-    }
-}
-
 fn shader_kind(
     code: Option<String>,
     effect: Option<&str>,
     given: Option<BTreeMap<String, Value>>,
-    size: Option<AnimV2>,
+    size: Option<Pair>,
 ) -> Result<Kind> {
     let (code, premultiplied) = match (code, effect) {
         (Some(_), Some(_)) => bail!("give `code` or `effect`, not both"),
@@ -674,25 +666,11 @@ fn check_fields(l: &LayerJson, kind: &str) -> Result<()> {
             bail!("`{f}` doesn't apply to {a} {kind} layer; {a} {kind} layer takes {}", ok.join(", "));
         }
     }
-    let glyph_vars = [
-        ("position", l.position.as_ref().is_some_and(AnimV2::reads_glyph_vars)),
-        ("anchor", l.anchor.as_ref().is_some_and(AnimV2::reads_glyph_vars)),
-        ("scale", l.scale.as_ref().is_some_and(AnimV2::reads_glyph_vars)),
-        ("rotation", l.rotation.as_ref().is_some_and(AnimF::reads_glyph_vars)),
-        ("opacity", l.opacity.as_ref().is_some_and(AnimF::reads_glyph_vars)),
-        ("size", l.size.as_ref().is_some_and(AnimV2::reads_glyph_vars)),
-        ("tint", l.tint.as_ref().is_some_and(AnimColor::reads_glyph_vars)),
-        ("color", l.color.as_ref().is_some_and(AnimColor::reads_glyph_vars)),
-        ("tracking", l.tracking.as_ref().is_some_and(AnimF::reads_glyph_vars)),
-        ("radius", l.radius.as_ref().is_some_and(AnimF::reads_glyph_vars)),
-        ("reveal.progress", l.reveal.as_ref().is_some_and(|r| r.progress.reads_glyph_vars())),
-    ];
-    for (f, reads) in glyph_vars {
-        if reads {
-            bail!("`{f}` reads `i` or `n`, which exist only in a text layer's `glyphs`");
-        }
-    }
     Ok(())
+}
+
+fn scalar(value: &Value) -> Result<Scalar> {
+    Scalar::parse(value, Scope::Layer)
 }
 
 fn parse_blend(name: Option<&str>) -> Result<Option<Blend>> {
@@ -706,19 +684,16 @@ fn parse_blend(name: Option<&str>) -> Result<Option<Blend>> {
     })
 }
 
-fn parse_clip(value: Option<&Value>) -> Result<Option<[AnimF; 4]>> {
+fn parse_clip(value: Option<&Value>) -> Result<Option<[Scalar; 4]>> {
     Ok(match value {
         None => None,
         Some(Value::Array(a)) if a.len() == 4 => {
             let c = [
-                AnimF::from_value(&a[0]).context("clip x")?,
-                AnimF::from_value(&a[1]).context("clip y")?,
-                AnimF::from_value(&a[2]).context("clip width")?,
-                AnimF::from_value(&a[3]).context("clip height")?,
+                scalar(&a[0]).context("clip x")?,
+                scalar(&a[1]).context("clip y")?,
+                scalar(&a[2]).context("clip width")?,
+                scalar(&a[3]).context("clip height")?,
             ];
-            if c.iter().any(AnimF::reads_glyph_vars) {
-                bail!("`clip` reads `i` or `n`, which exist only in a text layer's `glyphs`");
-            }
             Some(c)
         }
         Some(v) => bail!("clip must be [x, y, width, height] in the parent's coordinates, got {v}"),
@@ -770,21 +745,14 @@ fn shader_params(effect: Option<&str>, given: Option<BTreeMap<String, Value>>) -
     for (name, v) in given {
         check_param_name(&name)?;
         let pv = match &v {
-            Value::String(s) if s.starts_with('#') => {
-                ParamValue::V(parse_hex(s).with_context(|| format!("param {name}"))?.map(AnimF::Const).to_vec())
-            }
-            Value::Array(a) if (2..=4).contains(&a.len()) && !a.iter().all(|k| k.get("t").is_some()) => ParamValue::V(
-                a.iter().map(AnimF::from_value).collect::<Result<_>>().with_context(|| format!("param {name}"))?,
+            Value::String(s) if s.starts_with('#') => ParamValue::V(
+                parse_hex(s).with_context(|| format!("param {name}"))?.map(|x| Scalar::constant([x])).to_vec(),
             ),
-            _ => ParamValue::F(AnimF::from_value(&v).with_context(|| format!("param {name}"))?),
+            Value::Array(a) if (2..=4).contains(&a.len()) && !a.iter().all(|k| k.get("t").is_some()) => {
+                ParamValue::V(a.iter().map(scalar).collect::<Result<_>>().with_context(|| format!("param {name}"))?)
+            }
+            _ => ParamValue::F(scalar(&v).with_context(|| format!("param {name}"))?),
         };
-        let reads = match &pv {
-            ParamValue::F(a) => a.reads_glyph_vars(),
-            ParamValue::V(c) => c.iter().any(AnimF::reads_glyph_vars),
-        };
-        if reads {
-            bail!("`params.{name}` reads `i` or `n`, which exist only in a text layer's `glyphs`");
-        }
         params.push((name, pv));
     }
     Ok(params)
@@ -896,7 +864,7 @@ mod tests {
     #[test]
     fn glyph_vars_only_in_glyphs() {
         let e = layer_err(r#"{"type": "rect", "size": [10, 10], "opacity": "i / n"}"#);
-        assert!(e.contains("`opacity` reads `i` or `n`"), "{e}");
+        assert!(e.contains("layers[0].opacity: `i` exists only in a text layer's `glyphs`"), "{e}");
     }
 
     #[test]
