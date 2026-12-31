@@ -1,4 +1,4 @@
-use crate::spec::{Align, FontRef};
+use crate::spec::{Align, FontRef, FontStyle};
 use anyhow::{Result, anyhow};
 use std::collections::HashMap;
 use swash::scale::{Render, ScaleContext, Source, image::Content};
@@ -87,7 +87,7 @@ impl Fonts {
         }
         let (bytes, index) = match f {
             FontRef::File(p) => (std::fs::read(p).map_err(|e| anyhow!("can't read font {}: {e}", p.display()))?, 0),
-            FontRef::Family { name, weight, italic } => {
+            FontRef::Family { name, weight, style } => {
                 let db = self.db.get_or_insert_with(|| {
                     let mut db = fontdb::Database::new();
                     db.load_system_fonts();
@@ -96,7 +96,10 @@ impl Fonts {
                 let q = fontdb::Query {
                     families: &[fontdb::Family::Name(name)],
                     weight: fontdb::Weight(*weight),
-                    style: if *italic { fontdb::Style::Italic } else { fontdb::Style::Normal },
+                    style: match style {
+                        FontStyle::Normal => fontdb::Style::Normal,
+                        FontStyle::Italic => fontdb::Style::Italic,
+                    },
                     stretch: fontdb::Stretch::Normal,
                 };
                 let id = db

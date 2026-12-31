@@ -1,123 +1,137 @@
-use crate::anim::{Color, Pair, Scalar, in_glyphs, parse_hex};
+use crate::anim::{Color, Pair, Scalar, in_glyphs, keyframes, parse_hex};
+use crate::effects::Effect;
 use crate::expr::Scope;
 use anyhow::{Context, Result, anyhow, bail};
-use serde::Deserialize;
+use serde::de::value::MapDeserializer;
+use serde::de::{Error as _, IgnoredAny, MapAccess, Visitor};
+use serde::{Deserialize, Deserializer};
 use serde_json::Value;
+use serde_json::value::RawValue;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
+pub struct Comp {
+    pub width: u32,
+    pub height: u32,
+    pub fps: f64,
+    pub duration: f64,
+    pub frames: u32,
+    pub background: [f64; 4],
+    pub audio: Vec<Audio>,
+    pub loudness: Option<f64>,
+    pub layers: Vec<Layer>,
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct SpecJson {
+struct CompJson<'a> {
     width: u32,
     height: u32,
     fps: f64,
     duration: f64,
-    #[serde(default)]
     background: Option<String>,
     #[serde(default)]
-    audio: Vec<AudioJson>,
-    #[serde(default)]
+    audio: Vec<Audio>,
     loudness: Option<f64>,
-    #[serde(default)]
-    layers: Vec<LayerJson>,
-    #[serde(default, rename = "$schema")]
+    #[serde(default, borrow)]
+    layers: Vec<&'a RawValue>,
+    #[serde(rename = "$schema")]
     _schema: Option<String>,
-    #[serde(default)]
-    _comment: Option<Value>,
+    _comment: Option<IgnoredAny>,
 }
 
-#[derive(Deserialize)]
+/// One audio source placed on the composition's timeline.
+#[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct AudioJson {
-    src: String,
+pub struct Audio {
+    pub src: PathBuf,
     #[serde(default)]
-    start: f64,
+    pub start: f64,
     #[serde(default)]
-    trim: f64,
+    pub trim: f64,
+    pub duration: Option<f64>,
+    #[serde(default = "full_volume")]
+    pub volume: f64,
     #[serde(default)]
-    duration: Option<f64>,
-    #[serde(default = "one")]
-    volume: f64,
+    pub fade_in: f64,
     #[serde(default)]
-    fade_in: f64,
-    #[serde(default)]
-    fade_out: f64,
+    pub fade_out: f64,
     #[serde(default, rename = "loop")]
-    looped: bool,
+    pub looped: bool,
 }
 
-fn one() -> f64 {
+fn full_volume() -> f64 {
     1.0
 }
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct LayerJson {
-    #[serde(rename = "type")]
-    kind: String,
-    name: Option<String>,
-    start: Option<f64>,
-    duration: Option<f64>,
-    end: Option<f64>,
-    position: Option<Pair>,
-    anchor: Option<Pair>,
-    scale: Option<Pair>,
-    rotation: Option<Scalar>,
-    opacity: Option<Scalar>,
-    blend: Option<String>,
-    clip: Option<Value>,
-    reveal: Option<RevealJson>,
-    mask: Option<MaskJson>,
-    size: Option<Pair>,
-    src: Option<String>,
-    fit: Option<String>,
-    tint: Option<Color>,
-    trim: Option<f64>,
-    #[serde(rename = "loop")]
-    looped: Option<bool>,
-    volume: Option<f64>,
-    muted: Option<bool>,
-    text: Option<String>,
-    font: Option<String>,
-    font_size: Option<f64>,
-    font_weight: Option<u16>,
-    font_style: Option<String>,
-    color: Option<Color>,
-    tracking: Option<Scalar>,
-    line_height: Option<f64>,
-    align: Option<String>,
-    max_width: Option<f64>,
-    #[serde(rename = "box")]
-    text_box: Option<String>,
-    glyphs: Option<Glyphs>,
-    oversample: Option<f64>,
-    radius: Option<Scalar>,
-    code: Option<String>,
-    effect: Option<String>,
-    params: Option<BTreeMap<String, Value>>,
-    layers: Option<Vec<LayerJson>>,
-    isolate: Option<bool>,
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Blend {
+    Normal,
+    Add,
+    Multiply,
+    Screen,
+}
+
+#[derive(Clone, Copy, Default, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Fit {
+    #[default]
+    Fill,
+    Contain,
+    Cover,
+}
+
+#[derive(Clone, Copy, Default, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Align {
+    Left,
+    #[default]
+    Center,
+    Right,
+}
+
+/// What a text layer's anchor measures.
+#[derive(Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TextBox {
+    #[default]
+    Layout,
+    Ink,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FontStyle {
+    #[default]
+    Normal,
+    Italic,
+}
+
+#[derive(Clone, Copy, Default, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MaskMode {
+    #[default]
+    Alpha = 1,
+    Luma = 2,
+    InvertAlpha = 3,
+    InvertLuma = 4,
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct RevealJson {
-    progress: Scalar,
-    #[serde(default)]
-    angle: Option<f64>,
-    #[serde(default)]
-    softness: Option<f64>,
+pub struct Reveal {
+    pub progress: Scalar,
+    pub angle: Option<f64>,
+    pub softness: Option<f64>,
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct MaskJson {
-    src: String,
-    #[serde(default)]
-    mode: Option<String>,
-    #[serde(default)]
-    rect: Option<[f64; 4]>,
+pub struct Mask {
+    pub src: PathBuf,
+    pub mode: Option<MaskMode>,
+    pub rect: Option<[f64; 4]>,
 }
 
 #[derive(Deserialize)]
@@ -133,78 +147,24 @@ pub struct Glyphs {
     pub rotation: Option<Scalar>,
 }
 
-pub struct Comp {
-    pub width: u32,
-    pub height: u32,
-    pub fps: f64,
-    pub duration: f64,
-    pub frames: u32,
-    pub background: [f64; 4],
-    pub audio: Vec<Audio>,
-    pub loudness: Option<f64>,
-    pub layers: Vec<Layer>,
-}
-
-/// One audio source placed on the composition's timeline.
-#[derive(Clone, Debug)]
-pub struct Audio {
-    pub src: PathBuf,
-    pub start: f64,
-    pub trim: f64,
-    pub duration: Option<f64>,
-    pub volume: f64,
-    pub fade_in: f64,
-    pub fade_out: f64,
-    pub looped: bool,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
-pub enum Blend {
-    Normal,
-    Add,
-    Multiply,
-    Screen,
-}
-
-#[derive(Clone, Copy, PartialEq, Debug)]
-pub enum Fit {
-    Fill,
-    Contain,
-    Cover,
-}
-
-#[derive(Clone, Copy, PartialEq, Debug)]
-pub enum Align {
-    Left,
-    Center,
-    Right,
-}
-
-#[derive(Clone, Copy, PartialEq, Debug)]
-pub enum MaskMode {
-    Alpha = 1,
-    Luma = 2,
-    InvertAlpha = 3,
-    InvertLuma = 4,
-}
-
-pub struct Reveal {
-    pub progress: Scalar,
-    pub angle: f64,
-    pub softness: f64,
-}
-
-pub struct Mask {
-    pub src: PathBuf,
-    pub mode: MaskMode,
-    pub rect: Option<[f64; 4]>,
-}
-
 pub struct Layer {
     pub id: usize,
     pub path: String,
     pub start: f64,
     pub duration: f64,
+    pub common: Common,
+    pub kind: Kind,
+}
+
+/// The fields every layer takes.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Common {
+    r#type: Type,
+    name: Option<String>,
+    start: Option<f64>,
+    duration: Option<f64>,
+    end: Option<f64>,
     pub position: Option<Pair>,
     pub anchor: Option<Pair>,
     pub scale: Option<Pair>,
@@ -214,548 +174,366 @@ pub struct Layer {
     pub clip: Option<[Scalar; 4]>,
     pub reveal: Option<Reveal>,
     pub mask: Option<Mask>,
-    pub kind: Kind,
+}
+
+const COMMON: [&str; 14] = [
+    "type", "name", "start", "duration", "end", "position", "anchor", "scale", "rotation", "opacity", "blend", "clip",
+    "reveal", "mask",
+];
+
+#[derive(Clone, Copy, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum Type {
+    Image,
+    Video,
+    Text,
+    Rect,
+    Ellipse,
+    Shader,
+    Group,
 }
 
 pub enum Kind {
-    Image {
-        src: PathBuf,
-        size: Option<Pair>,
-        fit: Fit,
-        tint: Option<Color>,
-    },
-    Video {
-        src: PathBuf,
-        size: Option<Pair>,
-        fit: Fit,
-        tint: Option<Color>,
-        trim: f64,
-        looped: bool,
-        volume: f64,
-        muted: bool,
-    },
-    Text(Box<TextSpec>),
-    Rect {
-        size: Pair,
-        color: Color,
-        radius: Option<Scalar>,
-    },
-    Ellipse {
-        size: Pair,
-        color: Color,
-    },
-    Shader(Box<ShaderSpec>),
-    Group {
-        layers: Vec<Layer>,
-        size: Option<Pair>,
-        isolate: bool,
-    },
+    Image(Image),
+    Video(Video),
+    Text { font: FontRef, text: Box<Text> },
+    Rect(Rect),
+    Ellipse(Ellipse),
+    Shader(Shader),
+    Group { layers: Vec<Layer>, size: Option<Pair>, isolate: bool },
 }
 
-pub struct TextSpec {
-    pub text: String,
-    pub font: FontRef,
-    pub font_size: f64,
-    pub color: Color,
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Image {
+    pub src: PathBuf,
+    pub size: Option<Pair>,
+    pub fit: Option<Fit>,
+    pub tint: Option<Color>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Video {
+    pub src: PathBuf,
+    pub size: Option<Pair>,
+    pub fit: Option<Fit>,
+    pub tint: Option<Color>,
+    pub trim: Option<f64>,
+    pub r#loop: Option<bool>,
+    pub volume: Option<f64>,
+    pub muted: Option<bool>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Text {
+    #[serde(rename = "text")]
+    pub content: String,
+    font: String,
+    font_weight: Option<u16>,
+    font_style: Option<FontStyle>,
+    pub font_size: Option<f64>,
+    pub color: Option<Color>,
     pub tracking: Option<Scalar>,
-    pub line_height: f64,
-    pub align: Align,
+    pub line_height: Option<f64>,
+    pub align: Option<Align>,
     pub max_width: Option<f64>,
-    pub ink_box: bool,
+    pub r#box: Option<TextBox>,
     pub glyphs: Option<Glyphs>,
-    pub oversample: f64,
+    pub oversample: Option<f64>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Rect {
+    pub size: Pair,
+    pub color: Option<Color>,
+    pub radius: Option<Scalar>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Ellipse {
+    pub size: Pair,
+    pub color: Option<Color>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum FontRef {
     File(PathBuf),
-    Family { name: String, weight: u16, italic: bool },
+    Family { name: String, weight: u16, style: FontStyle },
 }
 
-pub enum ParamValue {
-    F(Scalar),
-    V(Vec<Scalar>),
-}
-
-pub struct ShaderSpec {
-    pub code: String,
-    pub premultiplied: bool,
-    pub params: Vec<(String, ParamValue)>,
+pub struct Shader {
     pub size: Option<Pair>,
+    pub source: ShaderSource,
+    pub params: BTreeMap<String, Param>,
+}
+
+pub enum ShaderSource {
+    Code(String),
+    Effect(Effect),
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ShaderJson {
+    size: Option<Pair>,
+    code: Option<String>,
+    effect: Option<Effect>,
+    params: Option<BTreeMap<String, Param>>,
+}
+
+/// A shader param: one to four numbers.
+pub struct Param(pub Vec<Scalar>);
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct GroupJson<'a> {
+    #[serde(borrow)]
+    layers: Option<Vec<&'a RawValue>>,
+    size: Option<Pair>,
+    isolate: Option<bool>,
 }
 
 pub fn load(path: &Path) -> Result<Comp> {
     let text = std::fs::read_to_string(path).with_context(|| format!("can't read {}", path.display()))?;
-    let dir = path.parent().map(Path::to_path_buf).unwrap_or_default();
-    let dir = if dir.as_os_str().is_empty() { PathBuf::from(".") } else { dir };
-    parse(&text, &dir)
+    let dir = path.parent().filter(|dir| !dir.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    parse(&text, dir)
 }
 
 pub fn parse(text: &str, dir: &Path) -> Result<Comp> {
     let de = &mut serde_json::Deserializer::from_str(text);
-    let spec: SpecJson = serde_path_to_error::deserialize(&mut *de).map_err(|e| {
+    let mut comp: CompJson = serde_path_to_error::deserialize(&mut *de).map_err(|e| {
         let path = e.path().to_string();
         let inner = e.into_inner();
         if path == "." || path == "?" { anyhow!("{inner}") } else { anyhow!("{path}: {inner}") }
     })?;
     de.end().map_err(|e| anyhow!("{e}: the file must hold one JSON object and nothing after it"))?;
-    if spec.width == 0 || spec.height == 0 || spec.width % 2 == 1 || spec.height % 2 == 1 {
-        bail!(
-            "width and height must be even and non-zero (video encoders need even sizes), got {}x{}",
-            spec.width,
-            spec.height
-        );
+    let (width, height) = (comp.width, comp.height);
+    if width == 0 || height == 0 || width % 2 == 1 || height % 2 == 1 {
+        bail!("width and height must be even and non-zero (video encoders need even sizes), got {width}x{height}");
     }
-    if !(spec.fps > 0.0 && spec.fps <= 240.0) {
-        bail!("fps must be more than 0 and at most 240, got {}", spec.fps);
+    if !(comp.fps > 0.0 && comp.fps <= 240.0) {
+        bail!("fps must be more than 0 and at most 240, got {}", comp.fps);
     }
-    if !(spec.duration > 0.0 && spec.duration.is_finite()) {
-        bail!("duration must be positive, got {}", spec.duration);
+    if comp.duration <= 0.0 {
+        bail!("duration must be positive, got {}", comp.duration);
     }
-    if let Some(l) = spec.loudness
-        && !(-70.0..=-5.0).contains(&l)
-    {
+    if let Some(l) = comp.loudness.filter(|l| !(-70.0..=-5.0).contains(l)) {
         bail!("loudness must be between -70 and -5 LUFS (social platforms target about -14), got {l}");
     }
-    let mut b = Builder { dir: dir.to_path_buf(), next_id: 0, errors: Vec::new() };
-    let layers = b.layers(spec.layers, "layers", spec.duration);
-    let mut audio = Vec::new();
-    for (i, a) in spec.audio.into_iter().enumerate() {
-        let src = b.asset(&a.src, &format!("audio[{i}].src"));
-        for (field, v) in [("trim", a.trim), ("volume", a.volume), ("fade_in", a.fade_in), ("fade_out", a.fade_out)] {
-            if !(v >= 0.0 && v.is_finite()) {
-                b.errors.push(format!("audio[{i}].{field} must be 0 or more, got {v}"));
-            }
-        }
-        if !a.start.is_finite() {
-            b.errors.push(format!("audio[{i}].start must be a number of seconds, got {}", a.start));
-        }
-        if let Some(d) = a.duration
-            && !(d > 0.0 && d.is_finite())
-        {
-            b.errors.push(format!("audio[{i}].duration must be positive, got {d}"));
-        }
-        audio.push(Audio {
-            src,
-            start: a.start,
-            trim: a.trim,
-            duration: a.duration,
-            volume: a.volume,
-            fade_in: a.fade_in,
-            fade_out: a.fade_out,
-            looped: a.looped,
-        });
+    let background = comp.background.as_deref().map(parse_hex).transpose().map_err(|e| anyhow!("background: {e}"))?;
+    let mut builder = Builder { dir, next_id: 0, errors: Vec::new() };
+    let layers = builder.layers(&comp.layers, "layers", comp.duration);
+    for (i, audio) in comp.audio.iter_mut().enumerate() {
+        builder.audio(audio, &format!("audio[{i}]"));
     }
-    let background = match spec.background.as_deref() {
-        None => [0.0, 0.0, 0.0, 1.0],
-        Some(s) => parse_hex(s).map_err(|e| anyhow!("background: {e}"))?,
-    };
-    if !b.errors.is_empty() {
-        bail!("{}", b.errors.join("\n"));
+    if !builder.errors.is_empty() {
+        bail!("{}", builder.errors.join("\n"));
     }
     Ok(Comp {
-        width: spec.width,
-        height: spec.height,
-        fps: spec.fps,
-        duration: spec.duration,
-        frames: (spec.duration * spec.fps).round().max(1.0) as u32,
-        background,
-        audio,
-        loudness: spec.loudness,
+        width,
+        height,
+        fps: comp.fps,
+        duration: comp.duration,
+        frames: (comp.duration * comp.fps).round().max(1.0) as u32,
+        background: background.unwrap_or([0.0, 0.0, 0.0, 1.0]),
+        audio: comp.audio,
+        loudness: comp.loudness,
         layers,
     })
 }
 
-struct Builder {
-    dir: PathBuf,
+type Fields<'a> = Vec<(String, &'a RawValue)>;
+
+struct FieldsVisitor;
+
+impl<'de> Visitor<'de> for FieldsVisitor {
+    type Value = Fields<'de>;
+
+    fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str("a layer object")
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+        std::iter::from_fn(|| map.next_entry().transpose()).collect()
+    }
+}
+
+/// Read some of a layer's fields, naming the exact one in an error. Line numbers are left out, because each
+/// field is parsed on its own and they'd count from its start.
+fn read<'a, T: Deserialize<'a>>(fields: Fields<'a>, at: &str) -> Result<T> {
+    serde_path_to_error::deserialize(MapDeserializer::new(fields.into_iter())).map_err(|e| {
+        let message = e.inner().to_string();
+        let message = message.rsplit_once(" at line ").map_or(message.as_str(), |(message, _)| message);
+        match e.path().to_string().as_str() {
+            "." | "?" => anyhow!("{at}: {message}"),
+            path => anyhow!("{at}.{path}: {message}"),
+        }
+    })
+}
+
+struct Builder<'a> {
+    dir: &'a Path,
     next_id: usize,
     errors: Vec<String>,
 }
 
-const COMMON: &[&str] = &[
-    "type", "name", "start", "duration", "end", "position", "anchor", "scale", "rotation", "opacity", "blend", "clip",
-    "reveal", "mask",
-];
-
-fn allowed(kind: &str) -> Option<&'static [&'static str]> {
-    Some(match kind {
-        "image" => &["src", "size", "fit", "tint"],
-        "video" => &["src", "size", "fit", "tint", "trim", "loop", "volume", "muted"],
-        "text" => &[
-            "text",
-            "font",
-            "font_size",
-            "font_weight",
-            "font_style",
-            "color",
-            "tracking",
-            "line_height",
-            "align",
-            "max_width",
-            "box",
-            "glyphs",
-            "oversample",
-        ],
-        "rect" => &["size", "color", "radius"],
-        "ellipse" => &["size", "color"],
-        "shader" => &["size", "code", "effect", "params"],
-        "group" => &["layers", "size", "isolate"],
-        _ => return None,
-    })
-}
-
-impl LayerJson {
-    fn present(&self) -> Vec<&'static str> {
-        let mut v = Vec::new();
-        macro_rules! chk { ($($f:ident => $n:literal),*) => { $( if self.$f.is_some() { v.push($n); } )* } }
-        chk!(src => "src", size => "size", fit => "fit", tint => "tint", trim => "trim", looped => "loop",
-             volume => "volume", muted => "muted", text => "text", font => "font", font_size => "font_size",
-             font_weight => "font_weight", font_style => "font_style", color => "color", tracking => "tracking",
-             line_height => "line_height", align => "align", max_width => "max_width", text_box => "box",
-             glyphs => "glyphs", oversample => "oversample", radius => "radius", code => "code", effect => "effect",
-             params => "params", layers => "layers", isolate => "isolate");
-        v
-    }
-}
-
-impl Builder {
-    fn asset(&mut self, src: &str, at: &str) -> PathBuf {
-        let p = self.dir.join(src);
-        if !p.is_file() {
-            self.errors.push(format!("{at}: file not found: {} (paths are relative to the spec file)", p.display()));
+impl Builder<'_> {
+    fn asset(&mut self, src: &mut PathBuf, at: &str) {
+        *src = self.dir.join(&src);
+        if !src.is_file() {
+            let src = src.display();
+            self.errors.push(format!("{at}: file not found: {src} (paths are relative to the spec file)"));
         }
-        p
     }
 
-    fn layers(&mut self, list: Vec<LayerJson>, at: &str, parent_dur: f64) -> Vec<Layer> {
-        let mut out = Vec::new();
-        for (i, l) in list.into_iter().enumerate() {
-            let here = format!("{at}[{i}]");
-            match self.layer(l, &here, parent_dur) {
-                Ok(Some(l)) => out.push(l),
-                Ok(None) => {}
-                Err(e) => self.errors.push(format!("{here}: {e}")),
+    fn audio(&mut self, a: &mut Audio, at: &str) {
+        self.asset(&mut a.src, &format!("{at}.src"));
+        for (field, v) in [("trim", a.trim), ("volume", a.volume), ("fade_in", a.fade_in), ("fade_out", a.fade_out)] {
+            if v < 0.0 {
+                self.errors.push(format!("{at}.{field} must be 0 or more, got {v}"));
             }
         }
-        out
+        if let Some(d) = a.duration.filter(|d| *d <= 0.0) {
+            self.errors.push(format!("{at}.duration must be positive, got {d}"));
+        }
     }
 
-    fn parse_mask(&mut self, mask: Option<MaskJson>, at: &str) -> Result<Option<Mask>> {
-        let Some(m) = mask else {
-            return Ok(None);
-        };
-        let mode = match m.mode.as_deref().unwrap_or("alpha") {
-            "alpha" => MaskMode::Alpha,
-            "luma" => MaskMode::Luma,
-            "invert_alpha" => MaskMode::InvertAlpha,
-            "invert_luma" => MaskMode::InvertLuma,
-            o => bail!("unknown mask mode `{o}`; use alpha, luma, invert_alpha or invert_luma"),
-        };
-        Ok(Some(Mask { src: self.asset(&m.src, &format!("{at}.mask.src")), mode, rect: m.rect }))
-    }
-
-    fn font_ref(
-        &mut self,
-        font: Option<String>,
-        weight: Option<u16>,
-        style: Option<&str>,
-        at: &str,
-    ) -> Result<FontRef> {
-        let Some(f) = font else {
-            bail!("a text layer needs `font`: a font file path (.ttf/.otf) or an installed family name")
-        };
-        let lower = f.to_ascii_lowercase();
-        if [".ttf", ".otf", ".ttc", ".otc"].iter().any(|e| lower.ends_with(e)) {
-            if weight.is_some() || style.is_some() {
-                bail!(
-                    "`font_weight` and `font_style` apply only when `font` is a family name; a font file is one weight and style, so point `font` at the file you want"
-                );
+    fn layers(&mut self, list: &[&RawValue], at: &str, parent_duration: f64) -> Vec<Layer> {
+        let mut layers = Vec::new();
+        for (i, raw) in list.iter().enumerate() {
+            match self.layer(raw, &format!("{at}[{i}]"), parent_duration) {
+                Ok(layer) => layers.extend(Some(layer).filter(|l| l.duration > 0.0)),
+                Err(e) => self.errors.push(e.to_string()),
             }
-            return Ok(FontRef::File(self.asset(&f, &format!("{at}.font"))));
         }
-        let italic = match style {
-            None | Some("normal") => false,
-            Some("italic") => true,
-            Some(o) => bail!("font_style must be normal or italic, got `{o}`"),
-        };
-        let weight = weight.unwrap_or(400);
-        if !(100..=900).contains(&weight) {
-            bail!("font_weight must be from 100 to 900, got {weight}");
-        }
-        Ok(FontRef::Family { name: f, weight, italic })
+        layers
     }
 
-    fn layer_kind(
-        &mut self,
-        kind: &str,
-        l: &mut LayerJson,
-        at: &str,
-        duration: f64,
-        has_clip_reveal_or_mask: bool,
-        has_reveal_or_mask: bool,
-    ) -> Result<Kind> {
-        let need =
-            |v: Option<&str>, what: &str| v.map(str::to_string).ok_or_else(|| anyhow!("a {kind} layer needs `{what}`"));
-        Ok(match kind {
-            "image" => {
-                let src = need(l.src.as_deref(), "src")?;
-                Kind::Image {
-                    src: self.asset(&src, &format!("{at}.src")),
-                    size: l.size.take(),
-                    fit: parse_fit(l.fit.as_deref())?,
-                    tint: l.tint.take(),
+    fn layer(&mut self, raw: &RawValue, at: &str, parent_duration: f64) -> Result<Layer> {
+        let fields = serde_json::Deserializer::from_str(raw.get()).deserialize_map(FieldsVisitor);
+        let fields = fields.map_err(|e| anyhow!("{at}: {e}"))?;
+        let (common, own) = fields.into_iter().partition(|(name, _)| COMMON.contains(&name.as_str()));
+        let mut common: Common = read(common, at)?;
+        let start = common.start.unwrap_or(0.0);
+        let duration = match (common.duration, common.end) {
+            (Some(_), Some(_)) => bail!("{at}: give `duration` or `end`, not both"),
+            (Some(duration), None) => duration,
+            (None, end) => end.unwrap_or(parent_duration) - start,
+        };
+        if let Some(mask) = &mut common.mask {
+            self.asset(&mut mask.src, &format!("{at}.mask.src"));
+        }
+        let kind = self.kind(&common, own, at, duration)?;
+        let path = common.name.as_ref().map_or(at.to_string(), |name| format!("{at} ({name})"));
+        let id = self.next_id;
+        self.next_id += 1;
+        Ok(Layer { id, path, start, duration, common, kind })
+    }
+
+    fn kind(&mut self, common: &Common, own: Fields, at: &str, duration: f64) -> Result<Kind> {
+        let masked = common.reveal.is_some() || common.mask.is_some();
+        Ok(match common.r#type {
+            Type::Image => {
+                let mut image: Image = read(own, at)?;
+                self.asset(&mut image.src, &format!("{at}.src"));
+                Kind::Image(image)
+            }
+            Type::Video => {
+                let mut video: Video = read(own, at)?;
+                self.asset(&mut video.src, &format!("{at}.src"));
+                Kind::Video(video)
+            }
+            Type::Text => {
+                let text: Box<Text> = read(own, at)?;
+                if let Some(o) = text.oversample.filter(|o| !(0.25..=8.0).contains(o)) {
+                    bail!("{at}.oversample must be from 0.25 to 8, got {o}");
                 }
+                Kind::Text { font: self.font(&text, at)?, text }
             }
-            "video" => {
-                let src = need(l.src.as_deref(), "src")?;
-                Kind::Video {
-                    src: self.asset(&src, &format!("{at}.src")),
-                    size: l.size.take(),
-                    fit: parse_fit(l.fit.as_deref())?,
-                    tint: l.tint.take(),
-                    trim: l.trim.unwrap_or(0.0),
-                    looped: l.looped.unwrap_or(false),
-                    volume: l.volume.unwrap_or(1.0),
-                    muted: l.muted.unwrap_or(false),
-                }
-            }
-            "text" => {
-                let text = need(l.text.as_deref(), "text")?;
-                let font = self.font_ref(l.font.take(), l.font_weight, l.font_style.as_deref(), at)?;
-                let align = parse_align(l.align.as_deref())?;
-                let ink_box = parse_text_box(l.text_box.as_deref())?;
-                Kind::Text(Box::new(TextSpec {
-                    text,
-                    font,
-                    font_size: l.font_size.unwrap_or(48.0),
-                    color: l.color.take().unwrap_or_else(|| Color::constant([1.0; 4])),
-                    tracking: l.tracking.take(),
-                    line_height: l.line_height.unwrap_or(1.2),
-                    align,
-                    max_width: l.max_width,
-                    ink_box,
-                    glyphs: l.glyphs.take(),
-                    oversample: parse_oversample(l.oversample)?,
-                }))
-            }
-            "rect" | "ellipse" => {
-                let size = l.size.take().ok_or_else(|| anyhow!("a {kind} layer needs `size`: [width, height]"))?;
-                let color = l.color.take().unwrap_or_else(|| Color::constant([1.0; 4]));
-                if kind == "rect" {
-                    Kind::Rect { size, color, radius: l.radius.take() }
-                } else {
-                    Kind::Ellipse { size, color }
-                }
-            }
-            "shader" => {
-                if has_clip_reveal_or_mask {
+            Type::Rect => Kind::Rect(read(own, at)?),
+            Type::Ellipse => Kind::Ellipse(read(own, at)?),
+            Type::Shader if masked || common.clip.is_some() => bail!(
+                "{at}: clip, reveal and mask don't apply to a shader layer; put it in a group with `isolate: true` and set them there"
+            ),
+            Type::Shader => Kind::Shader(shader(read(own, at)?).map_err(|e| anyhow!("{at}: {e}"))?),
+            Type::Group => {
+                let group: GroupJson = read(own, at)?;
+                let layers = self.layers(&group.layers.unwrap_or_default(), &format!("{at}.layers"), duration);
+                let isolate = group.isolate.unwrap_or(false);
+                if masked && !isolate {
                     bail!(
-                        "clip, reveal and mask don't apply to a shader layer; put it in a group with `isolate: true` and set them there"
+                        "{at}: reveal and mask on a group need `isolate: true` (the group is drawn to its own layer first)"
                     );
                 }
-                shader_kind(l.code.take(), l.effect.as_deref(), l.params.take(), l.size.take())?
+                Kind::Group { layers, size: group.size, isolate }
             }
-            "group" => {
-                let children = l.layers.take().unwrap_or_default();
-                let layers = self.layers(children, &format!("{at}.layers"), duration);
-                let isolate = l.isolate.unwrap_or(false);
-                if !isolate && has_reveal_or_mask {
-                    bail!(
-                        "reveal and mask on a group need `isolate: true` (the group is drawn to its own layer first)"
-                    );
-                }
-                Kind::Group { layers, size: l.size.take(), isolate }
-            }
-            _ => unreachable!(),
         })
     }
 
-    fn layer(&mut self, mut l: LayerJson, at: &str, parent_dur: f64) -> Result<Option<Layer>> {
-        let kind = l.kind.clone();
-        let kind = kind.as_str();
-        check_fields(&l, kind)?;
-        let path = match &l.name {
-            Some(n) => format!("{at} ({n})"),
-            None => at.to_string(),
-        };
-        let start = l.start.unwrap_or(0.0);
-        let duration = layer_duration(l.duration, l.end, start, parent_dur)?;
-        let blend = parse_blend(l.blend.as_deref())?;
-        let clip = parse_clip(l.clip.as_ref())?;
-        let reveal = l.reveal.take().map(|r| Reveal {
-            progress: r.progress,
-            angle: r.angle.unwrap_or(0.0),
-            softness: r.softness.unwrap_or(0.0),
-        });
-        let mask = self.parse_mask(l.mask.take(), at)?;
-        let k = self.layer_kind(
-            kind,
-            &mut l,
-            at,
-            duration,
-            clip.is_some() || reveal.is_some() || mask.is_some(),
-            reveal.is_some() || mask.is_some(),
-        )?;
-        if duration <= 0.0 {
-            return Ok(None);
+    fn font(&mut self, text: &Text, at: &str) -> Result<FontRef> {
+        let name = text.font.to_ascii_lowercase();
+        if [".ttf", ".otf", ".ttc", ".otc"].iter().any(|extension| name.ends_with(extension)) {
+            if text.font_weight.is_some() || text.font_style.is_some() {
+                bail!(
+                    "{at}: `font_weight` and `font_style` apply only when `font` is a family name; a font file is one weight and style, so point `font` at the file you want"
+                );
+            }
+            let mut file = PathBuf::from(&text.font);
+            self.asset(&mut file, &format!("{at}.font"));
+            return Ok(FontRef::File(file));
         }
-        let id = self.next_id;
-        self.next_id += 1;
-        Ok(Some(Layer {
-            id,
-            path,
-            start,
-            duration,
-            position: l.position,
-            anchor: l.anchor,
-            scale: l.scale,
-            rotation: l.rotation,
-            opacity: l.opacity,
-            blend,
-            clip,
-            reveal,
-            mask,
-            kind: k,
-        }))
+        let weight = text.font_weight.unwrap_or(400);
+        if !(100..=900).contains(&weight) {
+            bail!("{at}.font_weight must be from 100 to 900, got {weight}");
+        }
+        Ok(FontRef::Family { name: text.font.clone(), weight, style: text.font_style.unwrap_or_default() })
     }
 }
 
-fn layer_duration(duration: Option<f64>, end: Option<f64>, start: f64, parent_dur: f64) -> Result<f64> {
-    Ok(match (duration, end) {
-        (Some(_), Some(_)) => bail!("give `duration` or `end`, not both"),
-        (Some(d), None) => d,
-        (None, Some(e)) => e - start,
-        (None, None) => parent_dur - start,
-    })
-}
-
-fn parse_oversample(oversample: Option<f64>) -> Result<f64> {
-    match oversample.unwrap_or(1.0) {
-        o if (0.25..=8.0).contains(&o) => Ok(o),
-        o => bail!("oversample must be from 0.25 to 8, got {o}"),
-    }
-}
-
-fn shader_kind(
-    code: Option<String>,
-    effect: Option<&str>,
-    given: Option<BTreeMap<String, Value>>,
-    size: Option<Pair>,
-) -> Result<Kind> {
-    let (code, premultiplied) = match (code, effect) {
+fn shader(json: ShaderJson) -> Result<Shader> {
+    let mut params = json.params.unwrap_or_default();
+    let source = match (json.code, json.effect) {
+        (Some(code), None) => ShaderSource::Code(code),
+        (None, Some(effect)) => ShaderSource::Effect(effect),
         (Some(_), Some(_)) => bail!("give `code` or `effect`, not both"),
-        (Some(c), None) => (c, false),
-        (None, Some(e)) => (
-            crate::effects::code(e)
-                .ok_or_else(|| anyhow!("unknown effect `{e}`; built in: {}", crate::effects::NAMES.join(", ")))?
-                .to_string(),
-            true,
-        ),
         (None, None) => bail!("a shader layer needs `code` (WGSL) or `effect` (a built-in name)"),
     };
-    let params = shader_params(effect, given)?;
-    Ok(Kind::Shader(Box::new(ShaderSpec { code, premultiplied, params, size })))
-}
-
-fn check_fields(l: &LayerJson, kind: &str) -> Result<()> {
-    let ok = allowed(kind)
-        .ok_or_else(|| anyhow!("unknown type `{kind}`; use image, video, text, rect, ellipse, shader or group"))?;
-    let a = if kind.starts_with(['a', 'e', 'i', 'o', 'u']) { "an" } else { "a" };
-    for f in l.present() {
-        if !ok.contains(&f) && !COMMON.contains(&f) {
-            bail!("`{f}` doesn't apply to {a} {kind} layer; {a} {kind} layer takes {}", ok.join(", "));
+    if let ShaderSource::Effect(effect) = source {
+        let names: Vec<&str> = effect.params().iter().map(|(name, _)| *name).collect();
+        if let Some(unknown) = params.keys().find(|name| !names.contains(&name.as_str())) {
+            bail!("`params.{unknown}` isn't a param of this effect; it takes {}", names.join(", "));
+        }
+        for (name, default) in effect.params() {
+            let default = || Param(default.iter().map(|x| Scalar::constant([*x])).collect());
+            params.entry((*name).to_string()).or_insert_with(default);
         }
     }
-    Ok(())
-}
-
-fn scalar(value: &Value) -> Result<Scalar> {
-    Scalar::parse(value, Scope::Layer)
-}
-
-fn parse_blend(name: Option<&str>) -> Result<Option<Blend>> {
-    Ok(match name {
-        None => None,
-        Some("normal") => Some(Blend::Normal),
-        Some("add") => Some(Blend::Add),
-        Some("multiply") => Some(Blend::Multiply),
-        Some("screen") => Some(Blend::Screen),
-        Some(b) => bail!("unknown blend `{b}`; use normal, add, multiply or screen"),
-    })
-}
-
-fn parse_clip(value: Option<&Value>) -> Result<Option<[Scalar; 4]>> {
-    Ok(match value {
-        None => None,
-        Some(Value::Array(a)) if a.len() == 4 => {
-            let c = [
-                scalar(&a[0]).context("clip x")?,
-                scalar(&a[1]).context("clip y")?,
-                scalar(&a[2]).context("clip width")?,
-                scalar(&a[3]).context("clip height")?,
-            ];
-            Some(c)
-        }
-        Some(v) => bail!("clip must be [x, y, width, height] in the parent's coordinates, got {v}"),
-    })
-}
-
-fn parse_fit(name: Option<&str>) -> Result<Fit> {
-    Ok(match name.unwrap_or("fill") {
-        "fill" => Fit::Fill,
-        "contain" => Fit::Contain,
-        "cover" => Fit::Cover,
-        o => bail!("unknown fit `{o}`; use fill, contain or cover"),
-    })
-}
-
-fn parse_align(name: Option<&str>) -> Result<Align> {
-    Ok(match name.unwrap_or("center") {
-        "left" => Align::Left,
-        "center" => Align::Center,
-        "right" => Align::Right,
-        o => bail!("align must be left, center or right, got `{o}`"),
-    })
-}
-
-fn parse_text_box(name: Option<&str>) -> Result<bool> {
-    Ok(match name.unwrap_or("layout") {
-        "layout" => false,
-        "ink" => true,
-        o => bail!("box must be layout or ink, got `{o}`"),
-    })
-}
-
-fn shader_params(effect: Option<&str>, given: Option<BTreeMap<String, Value>>) -> Result<Vec<(String, ParamValue)>> {
-    let mut params = Vec::new();
-    let defaults = effect.map(crate::effects::defaults).unwrap_or_default();
-    let mut given = given.unwrap_or_default();
-    if let Some(e) = effect {
-        let names: Vec<&str> = defaults.iter().map(|(n, _)| *n).collect();
-        if let Some(bad) = given.keys().find(|k| !names.contains(&k.as_str())) {
-            bail!("`params.{bad}` isn't a param of the {e} effect; it takes {}", names.join(", "));
-        }
-    }
-    for (name, v) in defaults {
-        given.entry(name.to_string()).or_insert(v);
-    }
-    if given.len() > 16 {
+    if params.len() > 16 {
         bail!("a shader takes at most 16 params");
     }
-    for (name, v) in given {
-        check_param_name(&name)?;
-        let pv = match &v {
-            Value::String(s) if s.starts_with('#') => ParamValue::V(
-                parse_hex(s).with_context(|| format!("param {name}"))?.map(|x| Scalar::constant([x])).to_vec(),
-            ),
-            Value::Array(a) if (2..=4).contains(&a.len()) && !a.iter().all(|k| k.get("t").is_some()) => {
-                ParamValue::V(a.iter().map(scalar).collect::<Result<_>>().with_context(|| format!("param {name}"))?)
+    params.keys().try_for_each(|name| check_param_name(name))?;
+    Ok(Shader { size: json.size, source, params })
+}
+
+impl<'de> Deserialize<'de> for Param {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let value = Value::deserialize(d)?;
+        let scalar = |v: &Value| Scalar::parse(v, Scope::Layer);
+        let parts = match &value {
+            Value::String(hex) if hex.starts_with('#') => {
+                parse_hex(hex).map(|color| color.map(|x| Scalar::constant([x])).to_vec())
             }
-            _ => ParamValue::F(scalar(&v).with_context(|| format!("param {name}"))?),
+            Value::Array(parts) if (2..=4).contains(&parts.len()) && keyframes(&value).is_none() => {
+                parts.iter().map(scalar).collect()
+            }
+            _ => scalar(&value).map(|x| vec![x]),
         };
-        params.push((name, pv));
+        parts.map(Param).map_err(D::Error::custom)
     }
-    Ok(params)
 }
 
 const RESERVED_SHADER_NAMES: &[&str] = &[
@@ -836,7 +614,7 @@ mod tests {
         let e = err(
             r#"{"width": 100, "height": 100, "fps": 30, "duration": 1, "layers": [{"type": "rect", "size": [1, 1], "text": "hi"}]}"#,
         );
-        assert!(e.contains("layers[0]") && e.contains("`text` doesn't apply to a rect"), "{e}");
+        assert!(e.contains("layers[0].text: unknown field `text`"), "{e}");
         let e = err(
             r#"{"width": 100, "height": 100, "fps": 30, "duration": 1, "layers": [{"type": "rect", "size": [1, 1], "opacity": "t +"}]}"#,
         );
@@ -854,7 +632,7 @@ mod tests {
     #[test]
     fn shader_params_are_checked() {
         let e = layer_err(r#"{"type": "shader", "effect": "grain", "params": {"amout": 1}}"#);
-        assert!(e.contains("`params.amout` isn't a param of the grain effect"), "{e}");
+        assert!(e.contains("`params.amout` isn't a param of this effect; it takes amount, size_px"), "{e}");
         let e = layer_err(r#"{"type": "shader", "code": "vec4f(1.0)", "params": {"from": 1}}"#);
         assert!(e.contains("reserved word"), "{e}");
         let e = layer_err(r#"{"type": "shader", "code": "vec4f(1.0)", "params": {"uv": 1}}"#);
@@ -870,7 +648,22 @@ mod tests {
     #[test]
     fn hidden_layers_are_still_checked() {
         let e = layer_err(r#"{"type": "group", "start": 5, "layers": [{"type": "sprite"}]}"#);
-        assert!(e.contains("unknown type `sprite`"), "{e}");
+        assert!(e.contains("layers[0].layers[0].type: unknown variant `sprite`"), "{e}");
+    }
+
+    #[test]
+    fn repeated_fields_are_rejected() {
+        let e = layer_err(r#"{"type": "rect", "size": [1, 1], "size": [2, 2]}"#);
+        assert!(e.contains("duplicate field `size`"), "{e}");
+        let e = layer_err(r#"{"type": "rect", "type": "ellipse", "size": [1, 1]}"#);
+        assert!(e.contains("duplicate field `type`"), "{e}");
+    }
+
+    #[test]
+    fn every_bad_layer_is_reported() {
+        let e = layer_err(r#"{"type": "rect"}, {"type": "group", "layers": [{"type": "rect", "size": [1, "t +"]}]}"#);
+        assert!(e.contains("layers[0]: missing field `size`"), "{e}");
+        assert!(e.contains("layers[1].layers[0].size: "), "{e}");
     }
 
     #[test]
@@ -885,8 +678,6 @@ mod tests {
         assert!(err(r#"{"width": 100, "height": 100, "fps": 0, "duration": 1}"#).contains("more than 0"));
         let e = layer_err(r#"{"type": "text", "text": "hi", "font": "f.ttf", "font_weight": 700}"#);
         assert!(e.contains("only when `font` is a family name"), "{e}");
-        let e = layer_err(r#"{"type": "ellipse", "text": "hi"}"#);
-        assert!(e.contains("doesn't apply to an ellipse layer"), "{e}");
     }
 
     #[test]
