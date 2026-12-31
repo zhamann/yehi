@@ -1,69 +1,57 @@
-use image::{RgbaImage, imageops};
+use image::{Rgba, RgbaImage, imageops};
 
 const GAP: u32 = 8;
-const BG: [u8; 4] = [24, 24, 27, 255];
+const BACKGROUND: Rgba<u8> = Rgba([24, 24, 27, 255]);
+const LABEL: Rgba<u8> = Rgba([0, 0, 0, 200]);
+const INK: Rgba<u8> = Rgba([255, 255, 255, 255]);
 
-fn glyph(c: char) -> [u8; 5] {
-    match c {
-        '0' => [7, 5, 5, 5, 7],
-        '1' => [2, 6, 2, 2, 7],
-        '2' => [7, 1, 7, 4, 7],
-        '3' => [7, 1, 7, 1, 7],
-        '4' => [5, 5, 7, 1, 1],
-        '5' => [7, 4, 7, 1, 7],
-        '6' => [7, 4, 7, 5, 7],
-        '7' => [7, 1, 1, 1, 1],
-        '8' => [7, 5, 7, 5, 7],
-        '9' => [7, 5, 7, 1, 7],
-        '.' => [0, 0, 0, 0, 2],
-        's' => [0, 3, 6, 1, 6],
-        _ => [0; 5],
-    }
-}
+const CHARACTERS: &str = "0123456789.s";
+/// Each character's five rows of three pixels, one bit a pixel.
+const BITMAPS: [[u8; 5]; 12] = [
+    [7, 5, 5, 5, 7],
+    [2, 6, 2, 2, 7],
+    [7, 1, 7, 4, 7],
+    [7, 1, 7, 1, 7],
+    [5, 5, 7, 1, 1],
+    [7, 4, 7, 1, 7],
+    [7, 4, 7, 5, 7],
+    [7, 1, 1, 1, 1],
+    [7, 5, 7, 5, 7],
+    [7, 5, 7, 1, 7],
+    [0, 0, 0, 0, 2],
+    [0, 3, 6, 1, 6],
+];
 
-fn label(img: &mut RgbaImage, x: u32, y: u32, text: &str, scale: u32) {
-    let width = text.len() as u32 * 4 * scale + scale;
-    let height = 7 * scale;
-    for yy in y..(y + height).min(img.height()) {
-        for xx in x..(x + width).min(img.width()) {
-            img.put_pixel(xx, yy, image::Rgba([0, 0, 0, 200]));
-        }
-    }
-    for (position, character) in text.chars().enumerate() {
-        for (row, bits) in glyph(character).iter().enumerate() {
-            for col in 0..3 {
-                if bits >> (2 - col) & 1 == 1 {
-                    for dy in 0..scale {
-                        for dx in 0..scale {
-                            let px = x + scale + (position as u32 * 4 + col) * scale + dx;
-                            let py = y + scale + row as u32 * scale + dy;
-                            if px < img.width() && py < img.height() {
-                                img.put_pixel(px, py, image::Rgba([255, 255, 255, 255]));
-                            }
-                        }
-                    }
-                }
+/// Draw text in a box, each character three pixels wide with one between, and every pixel `scale` wide.
+fn label(image: &mut RgbaImage, [left, top]: [u32; 2], text: &str, scale: u32) {
+    let bitmaps: Vec<[u8; 5]> = text.chars().filter_map(|c| CHARACTERS.find(c)).map(|i| BITMAPS[i]).collect();
+    let inked = |x: u32, y: u32| {
+        let (column, row) = (x.checked_sub(1)?, y.checked_sub(1)?);
+        let bits = bitmaps.get(column as usize / 4)?.get(row as usize)?;
+        Some(bits << (column % 4) & 0b100 != 0)
+    };
+    for y in 0..7 * scale {
+        for x in 0..(bitmaps.len() as u32 * 4 + 1) * scale {
+            if let Some(pixel) = image.get_pixel_mut_checked(left + x, top + y) {
+                *pixel = if inked(x / scale, y / scale) == Some(true) { INK } else { LABEL };
             }
         }
     }
 }
 
+/// Lay out frames in a grid about as wide as it is tall, each labeled with its time.
 pub fn compose(frames: &[(f64, RgbaImage)], width: u32) -> RgbaImage {
-    let (fw, fh) = frames[0].1.dimensions();
-    let th = (f64::from(fh) * f64::from(width) / f64::from(fw)).round() as u32;
-    let n = frames.len() as u32;
-    let mut cols = 1;
-    while cols < n && (cols * (width + GAP)) < n.div_ceil(cols) * (th + GAP) {
-        cols += 1;
+    let (frame_width, frame_height) = frames[0].1.dimensions();
+    let height = (f64::from(frame_height) * f64::from(width) / f64::from(frame_width)).round() as u32;
+    let count = frames.len() as u32;
+    let [across, down] = [width + GAP, height + GAP];
+    let columns = (1..count).find(|n| n * across >= count.div_ceil(*n) * down).unwrap_or(count);
+    let mut sheet = RgbaImage::from_pixel(columns * across + GAP, count.div_ceil(columns) * down + GAP, BACKGROUND);
+    for (i, (time, frame)) in (0..).zip(frames) {
+        let [x, y] = [GAP + i % columns * across, GAP + i / columns * down];
+        let thumbnail = imageops::resize(frame, width, height, imageops::FilterType::Triangle);
+        imageops::overlay(&mut sheet, &thumbnail, x.into(), y.into());
+        label(&mut sheet, [x, y], &format!("{time:.2}s"), (width / 90).max(2));
     }
-    let rows = n.div_ceil(cols);
-    let mut out = RgbaImage::from_pixel(cols * (width + GAP) + GAP, rows * (th + GAP) + GAP, image::Rgba(BG));
-    let scale = (width / 90).max(2);
-    for (k, (t, img)) in frames.iter().enumerate() {
-        let thumb = imageops::resize(img, width, th, imageops::FilterType::Triangle);
-        let (x, y) = (GAP + (k as u32 % cols) * (width + GAP), GAP + (k as u32 / cols) * (th + GAP));
-        imageops::overlay(&mut out, &thumb, i64::from(x), i64::from(y));
-        label(&mut out, x, y, &format!("{t:.2}s"), scale);
-    }
-    out
+    sheet
 }

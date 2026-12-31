@@ -22,6 +22,16 @@ pub struct Comp {
     pub layers: Vec<Layer>,
 }
 
+impl Comp {
+    /// The frame on screen at a time in seconds.
+    pub fn frame_at(&self, time: f64) -> Result<u32> {
+        if !(0.0..=self.duration).contains(&time) {
+            bail!("time {time} is outside the video, which runs from 0 to {}s", self.duration);
+        }
+        Ok(((time * self.fps + 1e-6) as u32).min(self.frames - 1))
+    }
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct CompJson<'a> {

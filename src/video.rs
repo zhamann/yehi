@@ -77,8 +77,11 @@ fn probe_streams(src: &Path, entries: &str) -> Result<Probe> {
 }
 
 /// Whether a file holds an audio stream ffmpeg can read.
-pub fn has_audio(src: &Path) -> Result<bool> {
-    Ok(probe_streams(src, "stream=codec_type")?.has_audio())
+pub fn check_audio(src: &Path) -> Result<()> {
+    if !probe_streams(src, "stream=codec_type")?.has_audio() {
+        bail!("{} has no audio stream", src.display());
+    }
+    Ok(())
 }
 
 pub fn probe(src: &Path) -> Result<Info> {
