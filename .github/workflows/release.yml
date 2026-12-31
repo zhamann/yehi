@@ -3,7 +3,7 @@ name: Release
 on:
   push:
     branches: [main]
-    paths: [Cargo.toml]
+    paths: [Cargo.toml, .github/workflows/release.yml]
 
 concurrency:
   group: release
@@ -148,7 +148,11 @@ jobs:
             if npm view "$name@$VERSION" version >/dev/null 2>&1; then
               echo "$name@$VERSION is already published"
             else
-              npm publish "./$dir" --access public --provenance --tag "$tag"
+              npm publish "./$dir" --access public --provenance --tag "$tag" || {
+                echo "Why npm refused trusted publishing, if it did:"
+                grep -h " oidc " ~/.npm/_logs/*-debug-0.log || true
+                exit 1
+              }
             fi
           done
       - name: GitHub release
