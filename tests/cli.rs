@@ -163,3 +163,99 @@ fn video_sound_stops_with_its_group() {
     assert!(loud(300, 700), "no sound while the group is on screen");
     assert!(!loud(800, 2000), "sound after the group ends");
 }
+
+fn render_spec(name: &str, spec: &str) -> image::RgbaImage {
+    let (file, png) = (tmp(&format!("{name}.json")), tmp(&format!("{name}.png")));
+    std::fs::write(&file, spec).unwrap();
+    yehi(&["still", file.to_str().unwrap(), "0.5", "-o", png.to_str().unwrap()]);
+    image::open(&png).unwrap().to_rgba8()
+}
+
+#[track_caller]
+fn assert_color(img: &image::RgbaImage, (x, y): (u32, u32), want: [u8; 3]) {
+    let got = img.get_pixel(x, y).0;
+    assert!(got.iter().zip(want).all(|(g, w)| g.abs_diff(w) <= 3), "at {x},{y}: expected {want:?}, got {got:?}");
+}
+
+#[test]
+fn every_kind_of_layer_draws() {
+    image::RgbaImage::from_fn(20, 10, |x, _| image::Rgba(if x < 10 { [255, 0, 0, 255] } else { [0, 0, 255, 255] }))
+        .save(tmp("halves.png"))
+        .unwrap();
+    image::RgbaImage::from_fn(20, 20, |_, y| image::Rgba([255, 255, 255, if y < 10 { 255 } else { 0 }]))
+        .save(tmp("top.png"))
+        .unwrap();
+    let img = render_spec(
+        "kinds",
+        r##"{"width": 200, "height": 100, "fps": 10, "duration": 1, "background": "#204060", "layers": [
+            {"type": "image", "src": "halves.png", "size": [40, 40], "fit": "cover", "position": [20, 20]},
+            {"type": "image", "src": "halves.png", "size": [40, 40], "fit": "contain", "position": [70, 20]},
+            {"type": "rect", "size": [40, 40], "radius": 20, "color": "#ffffff", "position": [120, 20]},
+            {"type": "ellipse", "size": [40, 20], "color": [1, "t", 0, 1], "position": [170, 20]},
+            {"type": "rect", "size": [40, 40], "color": "#00ff00", "position": [20, 70], "mask": {"src": "top.png"}},
+            {"type": "rect", "size": [40, 40], "position": [70, 70], "reveal": {"progress": 0.5}},
+            {"type": "rect", "size": [40, 40], "position": [120, 70], "clip": [100, 50, 40, 20]},
+            {"type": "shader", "size": [40, 40], "position": [170, 70], "params": {"red": "t"},
+             "code": "return vec4f(red, backdrop(px).gb, 1.0);"}]}"##,
+    );
+    let background = [32, 64, 96];
+    for (at, want) in [
+        ((10, 20), [255, 0, 0]),
+        ((30, 20), [0, 0, 255]),
+        ((60, 20), [255, 0, 0]),
+        ((60, 5), background),
+        ((120, 20), [255; 3]),
+        ((102, 2), background),
+        ((170, 20), [255, 128, 0]),
+        ((170, 5), background),
+        ((20, 55), [0, 255, 0]),
+        ((20, 85), background),
+        ((55, 70), [255; 3]),
+        ((85, 70), background),
+        ((120, 55), [255; 3]),
+        ((120, 85), background),
+        ((170, 70), [128, 64, 96]),
+    ] {
+        assert_color(&img, at, want);
+    }
+}
+
+#[test]
+fn groups_and_blends_composite() {
+    let img = render_spec(
+        "groups",
+        r##"{"width": 160, "height": 40, "fps": 10, "duration": 1, "background": "#808080", "layers": [
+            {"type": "rect", "size": [40, 40], "color": "#804020", "position": [20, 20], "blend": "add"},
+            {"type": "rect", "size": [40, 40], "color": "#804020", "position": [60, 20], "blend": "multiply"},
+            {"type": "group", "opacity": 0.5, "size": [40, 40], "position": [100, 20], "layers": [
+                {"type": "rect", "size": [40, 40], "color": "#000000"}, {"type": "rect", "size": [40, 40], "color": "#ffffff"}]},
+            {"type": "group", "opacity": 0.5, "size": [40, 40], "position": [140, 20], "isolate": true, "layers": [
+                {"type": "rect", "size": [40, 40], "color": "#ffffff"},
+                {"type": "group", "start": 0.4, "layers": [
+                    {"type": "rect", "size": [40, 40], "color": "#000000", "start": 0.2},
+                    {"type": "rect", "size": [40, 40], "color": "#ff0000", "opacity": "t * 10"}]}]}]}"##,
+    );
+    assert_color(&img, (20, 20), [255, 192, 160]);
+    assert_color(&img, (60, 20), [64, 32, 16]);
+    assert_color(&img, (100, 20), [160; 3]);
+    assert_color(&img, (140, 20), [192, 64, 64]);
+}
+
+#[test]
+fn glyphs_animate_one_by_one() {
+    let font = concat!(env!("CARGO_MANIFEST_DIR"), "/examples/fonts/Inter-Bold.ttf");
+    let img = render_spec(
+        "glyphs",
+        &format!(
+            r##"{{"width": 200, "height": 100, "fps": 10, "duration": 1, "layers": [
+                {{"type": "text", "text": "II", "font": "{font}", "font_size": 100, "tracking": 0.5, "box": "ink",
+                 "glyphs": {{"opacity": "i == n - 1", "offset": ["0", "10 * i"]}}}}]}}"##
+        ),
+    );
+    let lit = |xs: std::ops::Range<u32>, ys: std::ops::Range<u32>| {
+        xs.flat_map(|x| ys.clone().map(move |y| (x, y))).filter(|&(x, y)| img.get_pixel(x, y)[0] > 200).count()
+    };
+    assert_eq!(lit(0..100, 0..100), 0, "the first glyph is transparent");
+    assert!(lit(100..200, 60..95) > 100, "the second glyph is drawn");
+    assert!(lit(100..200, 0..22) == 0, "and moved down");
+}
