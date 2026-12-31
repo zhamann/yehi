@@ -36,7 +36,7 @@ yehi video  video.json -o part.mp4 --start 10 --end 14   # just that part, with 
 | `width`, `height` | Even pixel sizes. Video output also needs `width` to be a multiple of 8 (1080, 1920, 720, 1280 are). |
 | `fps`, `duration` | Frames per second (more than 0, up to 240) and length in seconds. |
 | `background` | Color under everything. Default black. |
-| `audio` | Sound placed on the timeline: `src`, `start` (s), `trim` (s skipped from the source), `duration`, `volume` (1 = unchanged), `fade_in`, `fade_out` (s), `loop`. |
+| `audio` | Sound placed on the timeline: `src`, `start` (s), `trim` (s skipped from the source), `duration`, `volume` (1 = unchanged), `fade_in`, `fade_out` (s), `loop`. None can be negative except `start`. |
 | `loudness` | Normalize the mix to this integrated loudness in LUFS, from -70 to -5 (social platforms target about -14). |
 | `layers` | Drawn first to last; later layers cover earlier ones. |
 | `$schema`, `_comment` | Ignored, for editors and notes. |
@@ -91,7 +91,7 @@ Images are drawn with mipmaps, so heavy downscaling stays smooth. Make images at
 
 ### video
 
-`src`, `size`, `fit`, `tint` as for images, plus `trim` (seconds skipped from the source), `loop`, `volume` (default 1), `muted`. Frame `k` of the layer shows the source frame on screen at source time `trim + k / fps`, whatever the clip's own frame rate. A clip that ends holds its last frame. Its audio joins the mix while the layer, and every group around it, is visible, unless `muted`.
+`src`, `size`, `fit`, `tint` as for images, plus `trim` (seconds skipped from the source, 0 or more), `loop`, `volume` (default 1, 0 or more), `muted`. Frame `k` of the layer shows the source frame on screen at source time `trim + k / fps`, whatever the clip's own frame rate. A clip that ends holds its last frame. Its audio joins the mix while the layer, and every group around it, is visible, unless `muted`.
 
 ### text
 
@@ -100,7 +100,7 @@ Images are drawn with mipmaps, so heavy downscaling stays smooth. Make images at
 | `text` | | The string. `\n` starts a new line. |
 | `font` | | A font file path (`.ttf`, `.otf`, `.ttc`), or an installed family name such as `"Helvetica"`. Prefer files: they render the same on every machine. |
 | `font_weight`, `font_style` | 400, `normal` | When `font` is a family name: weight 100–900, `normal` or `italic`. A font file is one weight and style, so these are errors with one. |
-| `font_size` | 48 | In pixels. |
+| `font_size` | 48 | In pixels, 0 or more. Each character can be up to 2046 pixels wide and tall, after `oversample`; draw larger ones with `scale`. |
 | `color` | white | *Animatable*. |
 | `tracking` | 0 | *Animatable* letter spacing as a fraction of `font_size` (0.1 adds a tenth of the size after each character). Animate it to track text in or out. |
 | `line_height` | 1.2 | Baseline to baseline, as a multiple of `font_size`. |
