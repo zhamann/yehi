@@ -247,9 +247,9 @@ fn glyphs_animate_one_by_one() {
     let img = render_spec(
         "glyphs",
         &format!(
-            r##"{{"width": 200, "height": 100, "fps": 10, "duration": 1, "layers": [
+            r#"{{"width": 200, "height": 100, "fps": 10, "duration": 1, "layers": [
                 {{"type": "text", "text": "II", "font": "{font}", "font_size": 100, "tracking": 0.5, "box": "ink",
-                 "glyphs": {{"opacity": "i == n - 1", "offset": ["0", "10 * i"]}}}}]}}"##
+                 "glyphs": {{"opacity": "i == n - 1", "offset": ["0", "10 * i"]}}}}]}}"#
         ),
     );
     let lit = |xs: std::ops::Range<u32>, ys: std::ops::Range<u32>| {
