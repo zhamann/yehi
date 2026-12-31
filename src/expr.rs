@@ -1,4 +1,5 @@
-use anyhow::{Result, anyhow, bail};
+use anyhow::{Context, Result, anyhow, bail};
+use std::f64::consts::{E, PI};
 
 /// Variables an expression can read. Unknown names are rejected at parse time.
 #[derive(Clone, Copy, Default)]
@@ -16,120 +17,185 @@ pub struct Vars {
     pub n: f64,
 }
 
-#[derive(Clone, Copy, Debug)]
-enum Var {
-    T,
-    Time,
-    Frame,
-    Dur,
-    I,
-    N,
+/// Where an expression is used, which decides the variables it can read.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Scope {
+    Layer,
+    Glyph,
 }
 
-#[derive(Clone, Copy, Debug)]
-enum Op {
-    Add,
-    Sub,
-    Mul,
-    Div,
-    Mod,
-    Pow,
-    Lt,
-    Le,
-    Gt,
-    Ge,
-    Eq,
-    Ne,
-    And,
-    Or,
-}
+type Call1 = fn(f64) -> f64;
+type Call2 = fn(f64, f64) -> f64;
+type Call3 = fn(f64, f64, f64) -> f64;
+type Call5 = fn(f64, f64, f64, f64, f64) -> f64;
 
+/// A parsed expression. Parts that read no variables are already evaluated, so a constant is a `Num`.
 #[derive(Clone, Debug)]
-enum Node {
+pub enum Expr {
     Num(f64),
-    Var(Var),
-    Neg(Box<Node>),
-    Not(Box<Node>),
-    Bin(Op, Box<Node>, Box<Node>),
-    Cond(Box<Node>, Box<Node>, Box<Node>),
-    Call(Func, Vec<Node>),
+    Var(fn(&Vars) -> f64),
+    Call1(Call1, Box<[Expr; 1]>),
+    Call2(Call2, Box<[Expr; 2]>),
+    Call3(Call3, Box<[Expr; 3]>),
+    Call5(Call5, Box<[Expr; 5]>),
 }
 
-#[derive(Clone, Debug)]
-pub struct Expr {
-    root: Node,
+#[derive(Clone, Copy)]
+enum Func {
+    One(Call1),
+    Two(Call2),
+    Three(Call3),
+    Five(Call5),
 }
 
-macro_rules! funcs {
-    ($( $name:literal => $variant:ident / $arity:expr ),* $(,)?) => {
-        #[derive(Clone, Copy, Debug)]
-        enum Func { $($variant),* }
-        fn lookup(name: &str) -> Option<(Func, usize)> {
-            match name { $($name => Some((Func::$variant, $arity)),)* _ => None }
-        }
-        pub const FUNCTION_NAMES: &[&str] = &[$($name),*];
-    };
+const LAYER_VARS: &[(&str, Expr)] = &[
+    ("t", Expr::Var(|v| v.t)),
+    ("time", Expr::Var(|v| v.time)),
+    ("frame", Expr::Var(|v| v.frame)),
+    ("dur", Expr::Var(|v| v.dur)),
+    ("pi", Expr::Num(PI)),
+    ("PI", Expr::Num(PI)),
+    ("e", Expr::Num(E)),
+    ("E", Expr::Num(E)),
+];
+
+const GLYPH_VARS: &[(&str, Expr)] = &[("i", Expr::Var(|v| v.i)), ("n", Expr::Var(|v| v.n))];
+
+const FUNCTIONS: &[(&str, Func)] = &[
+    ("sin", Func::One(f64::sin)),
+    ("cos", Func::One(f64::cos)),
+    ("tan", Func::One(f64::tan)),
+    ("asin", Func::One(f64::asin)),
+    ("acos", Func::One(f64::acos)),
+    ("atan", Func::One(f64::atan)),
+    ("atan2", Func::Two(f64::atan2)),
+    ("sqrt", Func::One(f64::sqrt)),
+    ("exp", Func::One(f64::exp)),
+    ("log", Func::One(f64::ln)),
+    ("pow", Func::Two(f64::powf)),
+    ("abs", Func::One(f64::abs)),
+    ("min", Func::Two(f64::min)),
+    ("max", Func::Two(f64::max)),
+    ("clamp", Func::Three(|x, a, b| x.clamp(a.min(b), b.max(a)))),
+    ("floor", Func::One(f64::floor)),
+    ("ceil", Func::One(f64::ceil)),
+    ("round", Func::One(f64::round)),
+    ("fract", Func::One(|x| x - x.floor())),
+    ("sign", Func::One(|x| f64::from(x > 0.0) - f64::from(x < 0.0))),
+    ("mix", Func::Three(mix)),
+    ("lerp", Func::Three(mix)),
+    ("step", Func::Two(|edge, x| f64::from(x >= edge))),
+    ("smoothstep", Func::Three(|a, b, x| smooth(unit((x - a) / (b - a))))),
+    ("remap", Func::Five(|x, in_lo, in_hi, lo, hi| mix(lo, hi, unit((x - in_lo) / (in_hi - in_lo))))),
+    ("rand", Func::One(hash)),
+    ("noise", Func::One(noise1)),
+    ("noise2", Func::Two(noise2)),
+];
+
+/// Easing curves, for expressions and keyframes. Input is clamped to 0..1.
+pub const EASINGS: &[(&str, Call1)] = &[
+    ("linear", unit),
+    ("inSine", |x| 1.0 - (unit(x) * PI / 2.0).cos()),
+    ("outSine", |x| (unit(x) * PI / 2.0).sin()),
+    ("inOutSine", |x| -((PI * unit(x)).cos() - 1.0) / 2.0),
+    ("inQuad", |x| quad(unit(x))),
+    ("outQuad", |x| ease_out(quad, x)),
+    ("inOutQuad", |x| ease_in_out(quad, x)),
+    ("inCubic", |x| cubic(unit(x))),
+    ("outCubic", |x| ease_out(cubic, x)),
+    ("inOutCubic", |x| ease_in_out(cubic, x)),
+    ("inQuart", |x| quart(unit(x))),
+    ("outQuart", |x| ease_out(quart, x)),
+    ("inOutQuart", |x| ease_in_out(quart, x)),
+    ("inExpo", |x| expo(unit(x))),
+    ("outExpo", |x| ease_out(expo, x)),
+    ("inOutExpo", |x| ease_in_out(expo, x)),
+    ("inBack", |x| back(1.70158, unit(x))),
+    ("outBack", |x| ease_out(|x| back(1.70158, x), x)),
+    ("inOutBack", |x| ease_in_out(|x| back(1.70158 * 1.525, x), x)),
+    ("outElastic", |x| elastic(unit(x))),
+    ("outBounce", |x| bounce(unit(x))),
+];
+
+/// Each operator's symbol, precedence, and the lowest precedence its right side may hold. Where one symbol
+/// starts another, the longer comes first.
+#[expect(clippy::float_cmp, reason = "the expression language's == and != compare exactly, like WGSL's")]
+const OPERATORS: &[(&str, u8, u8, Call2)] = &[
+    ("||", 1, 2, |x, y| f64::from(x != 0.0 || y != 0.0)),
+    ("&&", 2, 3, |x, y| f64::from(x != 0.0 && y != 0.0)),
+    ("==", 3, 4, |x, y| f64::from(x == y)),
+    ("!=", 3, 4, |x, y| f64::from(x != y)),
+    ("<=", 4, 5, |x, y| f64::from(x <= y)),
+    (">=", 4, 5, |x, y| f64::from(x >= y)),
+    ("<", 4, 5, |x, y| f64::from(x < y)),
+    (">", 4, 5, |x, y| f64::from(x > y)),
+    ("+", 5, 6, |x, y| x + y),
+    ("-", 5, 6, |x, y| x - y),
+    ("**", 8, 8, f64::powf),
+    ("^", 8, 8, f64::powf),
+    ("*", 6, 7, |x, y| x * y),
+    ("/", 6, 7, |x, y| x / y),
+    ("%", 6, 7, f64::rem_euclid),
+];
+const PREFIX_PRECEDENCE: u8 = 7;
+
+fn unit(x: f64) -> f64 {
+    x.clamp(0.0, 1.0)
 }
 
-funcs! {
-    "sin" => Sin/1, "cos" => Cos/1, "tan" => Tan/1, "asin" => Asin/1, "acos" => Acos/1, "atan" => Atan/1,
-    "atan2" => Atan2/2, "sqrt" => Sqrt/1, "exp" => Exp/1, "log" => Log/1, "pow" => Pow/2, "abs" => Abs/1,
-    "min" => Min/2, "max" => Max/2, "clamp" => Clamp/3, "floor" => Floor/1, "ceil" => Ceil/1,
-    "round" => Round/1, "fract" => Fract/1, "sign" => Sign/1, "mix" => Mix/3, "lerp" => Lerp/3,
-    "step" => Step/2, "smoothstep" => Smoothstep/3, "remap" => Remap/5,
-    "rand" => Rand/1, "noise" => Noise/1, "noise2" => Noise2/2,
-    "linear" => Linear/1,
-    "inSine" => InSine/1, "outSine" => OutSine/1, "inOutSine" => InOutSine/1,
-    "inQuad" => InQuad/1, "outQuad" => OutQuad/1, "inOutQuad" => InOutQuad/1,
-    "inCubic" => InCubic/1, "outCubic" => OutCubic/1, "inOutCubic" => InOutCubic/1,
-    "inQuart" => InQuart/1, "outQuart" => OutQuart/1, "inOutQuart" => InOutQuart/1,
-    "inExpo" => InExpo/1, "outExpo" => OutExpo/1, "inOutExpo" => InOutExpo/1,
-    "inBack" => InBack/1, "outBack" => OutBack/1, "inOutBack" => InOutBack/1,
-    "outElastic" => OutElastic/1, "outBounce" => OutBounce/1,
+fn mix(a: f64, b: f64, k: f64) -> f64 {
+    a + (b - a) * k
 }
 
-/// Easing by name, for keyframes. Input is clamped to 0..1.
-pub fn ease(name: &str, x: f64) -> Option<f64> {
-    let (f, arity) = lookup(name)?;
-    if arity != 1 || !is_ease(f) {
-        return None;
+fn smooth(x: f64) -> f64 {
+    x * x * (3.0 - 2.0 * x)
+}
+
+fn ease_out(ease_in: Call1, x: f64) -> f64 {
+    1.0 - ease_in(1.0 - unit(x))
+}
+
+fn ease_in_out(ease_in: Call1, x: f64) -> f64 {
+    let x = unit(x);
+    if x < 0.5 { ease_in(2.0 * x) / 2.0 } else { 1.0 - ease_in(2.0 - 2.0 * x) / 2.0 }
+}
+
+fn quad(x: f64) -> f64 {
+    x.powi(2)
+}
+
+fn cubic(x: f64) -> f64 {
+    x.powi(3)
+}
+
+fn quart(x: f64) -> f64 {
+    x.powi(4)
+}
+
+fn expo(x: f64) -> f64 {
+    if x <= 0.0 { 0.0 } else { 2f64.powf(10.0 * x - 10.0) }
+}
+
+fn back(overshoot: f64, x: f64) -> f64 {
+    (overshoot + 1.0) * x.powi(3) - overshoot * x * x
+}
+
+fn elastic(x: f64) -> f64 {
+    if x <= 0.0 || x >= 1.0 {
+        return x;
     }
-    Some(call(f, &[x]))
+    2f64.powf(-10.0 * x) * ((x * 10.0 - 0.75) * (2.0 * PI / 3.0)).sin() + 1.0
 }
 
-pub fn is_ease_name(name: &str) -> bool {
-    matches!(lookup(name), Some((f, 1)) if is_ease(f))
-}
-
-fn is_ease(f: Func) -> bool {
-    use Func::{
-        InBack, InCubic, InExpo, InOutBack, InOutCubic, InOutExpo, InOutQuad, InOutQuart, InOutSine, InQuad, InQuart,
-        InSine, Linear, OutBack, OutBounce, OutCubic, OutElastic, OutExpo, OutQuad, OutQuart, OutSine,
+fn bounce(x: f64) -> f64 {
+    let (center, floor) = match x * 2.75 {
+        ..1.0 => (0.0, 0.0),
+        ..2.0 => (1.5, 0.75),
+        ..2.5 => (2.25, 0.9375),
+        _ => (2.625, 0.984_375),
     };
-    matches!(
-        f,
-        Linear
-            | InSine
-            | OutSine
-            | InOutSine
-            | InQuad
-            | OutQuad
-            | InOutQuad
-            | InCubic
-            | OutCubic
-            | InOutCubic
-            | InQuart
-            | OutQuart
-            | InOutQuart
-            | InExpo
-            | OutExpo
-            | InOutExpo
-            | InBack
-            | OutBack
-            | InOutBack
-            | OutElastic
-            | OutBounce
-    )
+    let x = x - center / 2.75;
+    7.5625 * x * x + floor
 }
 
 fn hash(x: f64) -> f64 {
@@ -147,479 +213,173 @@ fn ihash(a: i64, b: i64) -> f64 {
 }
 
 fn noise1(x: f64) -> f64 {
-    let cell = x.floor();
-    let offset = x - cell;
-    let blend = offset * offset * (3.0 - 2.0 * offset);
-    let left = ihash(cell as i64, 0);
-    let right = ihash(cell as i64 + 1, 0);
-    (left + (right - left) * blend) * 2.0 - 1.0
+    let cell = x.floor() as i64;
+    mix(ihash(cell, 0), ihash(cell + 1, 0), smooth(x - x.floor())) * 2.0 - 1.0
 }
 
 fn noise2(x: f64, y: f64) -> f64 {
-    let (ix, iy) = (x.floor(), y.floor());
-    let (fx, fy) = (x - ix, y - iy);
-    let (ux, uy) = (fx * fx * (3.0 - 2.0 * fx), fy * fy * (3.0 - 2.0 * fy));
-    let (ix, iy) = (ix as i64, iy as i64);
-    let top_left = ihash(ix, iy);
-    let top_right = ihash(ix + 1, iy);
-    let bottom_left = ihash(ix, iy + 1);
-    let bottom_right = ihash(ix + 1, iy + 1);
-    let top = top_left + (top_right - top_left) * ux;
-    let bot = bottom_left + (bottom_right - bottom_left) * ux;
-    (top + (bot - top) * uy) * 2.0 - 1.0
+    let (column, row) = (x.floor() as i64, y.floor() as i64);
+    let along = |row| mix(ihash(column, row), ihash(column + 1, row), smooth(x - x.floor()));
+    mix(along(row), along(row + 1), smooth(y - y.floor())) * 2.0 - 1.0
 }
 
-fn call(func: Func, args: &[f64]) -> f64 {
-    use Func::{
-        Abs, Acos, Asin, Atan, Atan2, Ceil, Clamp, Cos, Exp, Floor, Fract, InBack, InCubic, InExpo, InOutBack,
-        InOutCubic, InOutExpo, InOutQuad, InOutQuart, InOutSine, InQuad, InQuart, InSine, Lerp, Linear, Log, Max, Min,
-        Mix, Noise, Noise2, OutBack, OutBounce, OutCubic, OutElastic, OutExpo, OutQuad, OutQuart, OutSine, Pow, Rand,
-        Remap, Round, Sign, Sin, Smoothstep, Sqrt, Step, Tan,
-    };
-    let clamp01 = |x: f64| x.clamp(0.0, 1.0);
-    match func {
-        Sin => args[0].sin(),
-        Cos => args[0].cos(),
-        Tan => args[0].tan(),
-        Asin => args[0].asin(),
-        Acos => args[0].acos(),
-        Atan => args[0].atan(),
-        Atan2 => args[0].atan2(args[1]),
-        Sqrt => args[0].sqrt(),
-        Exp => args[0].exp(),
-        Log => args[0].ln(),
-        Pow => args[0].powf(args[1]),
-        Abs => args[0].abs(),
-        Min => args[0].min(args[1]),
-        Max => args[0].max(args[1]),
-        Clamp => args[0].clamp(args[1].min(args[2]), args[2].max(args[1])),
-        Floor => args[0].floor(),
-        Ceil => args[0].ceil(),
-        Round => args[0].round(),
-        Fract => args[0] - args[0].floor(),
-        Sign => {
-            if args[0] > 0.0 {
-                1.0
-            } else if args[0] < 0.0 {
-                -1.0
-            } else {
-                0.0
-            }
-        }
-        Mix | Lerp => args[0] + (args[1] - args[0]) * args[2],
-        Step => {
-            if args[1] >= args[0] {
-                1.0
-            } else {
-                0.0
-            }
-        }
-        Smoothstep => {
-            let x = clamp01((args[2] - args[0]) / (args[1] - args[0]));
-            x * x * (3.0 - 2.0 * x)
-        }
-        Remap => args[3] + (args[4] - args[3]) * clamp01((args[0] - args[1]) / (args[2] - args[1])),
-        Rand => hash(args[0]),
-        Noise => noise1(args[0]),
-        Noise2 => noise2(args[0], args[1]),
-        Linear | InSine | OutSine | InOutSine | InQuad | OutQuad | InOutQuad | InCubic | OutCubic | InOutCubic
-        | InQuart | OutQuart | InOutQuart | InExpo | OutExpo | InOutExpo | InBack | OutBack | InOutBack
-        | OutElastic | OutBounce => apply_easing(func, clamp01(args[0])),
-    }
+/// Look a name up in a table.
+pub fn named<T: Copy>(table: &[(&str, T)], name: &str) -> Option<T> {
+    table.iter().find(|(known, _)| *known == name).map(|(_, value)| *value)
 }
 
-fn apply_easing(func: Func, x: f64) -> f64 {
-    use Func::{
-        InBack, InCubic, InExpo, InOutBack, InOutCubic, InOutExpo, InOutQuad, InOutQuart, InOutSine, InQuad, InQuart,
-        InSine, OutBack, OutBounce, OutCubic, OutElastic, OutExpo, OutQuad, OutQuart, OutSine,
+fn call(name: &str, func: Func, args: Vec<Expr>) -> Result<Expr> {
+    let given = args.len();
+    let constant = args.iter().all(|a| matches!(a, Expr::Num(_)));
+    let (arity, call) = match func {
+        Func::One(f) => (1, args.try_into().map(|a| Expr::Call1(f, Box::new(a)))),
+        Func::Two(f) => (2, args.try_into().map(|a| Expr::Call2(f, Box::new(a)))),
+        Func::Three(f) => (3, args.try_into().map(|a| Expr::Call3(f, Box::new(a)))),
+        Func::Five(f) => (5, args.try_into().map(|a| Expr::Call5(f, Box::new(a)))),
     };
-    use std::f64::consts::PI;
-    match func {
-        InSine => 1.0 - (x * PI / 2.0).cos(),
-        OutSine => (x * PI / 2.0).sin(),
-        InOutSine => -((PI * x).cos() - 1.0) / 2.0,
-        InQuad => x.powi(2),
-        OutQuad => 1.0 - (1.0 - x).powi(2),
-        InOutQuad => {
-            if x < 0.5 {
-                2.0 * x * x
-            } else {
-                1.0 - (-2.0 * x + 2.0).powi(2) / 2.0
-            }
-        }
-        InCubic => x.powi(3),
-        OutCubic => 1.0 - (1.0 - x).powi(3),
-        InOutCubic => {
-            if x < 0.5 {
-                4.0 * x * x * x
-            } else {
-                1.0 - (-2.0 * x + 2.0).powi(3) / 2.0
-            }
-        }
-        InQuart => x.powi(4),
-        OutQuart => 1.0 - (1.0 - x).powi(4),
-        InOutQuart => {
-            if x < 0.5 {
-                8.0 * x.powi(4)
-            } else {
-                1.0 - (-2.0 * x + 2.0).powi(4) / 2.0
-            }
-        }
-        InExpo => {
-            if x <= 0.0 {
-                0.0
-            } else {
-                2f64.powf(10.0 * x - 10.0)
-            }
-        }
-        OutExpo => {
-            if x >= 1.0 {
-                1.0
-            } else {
-                1.0 - 2f64.powf(-10.0 * x)
-            }
-        }
-        InOutExpo => {
-            if x <= 0.0 {
-                0.0
-            } else if x >= 1.0 {
-                1.0
-            } else if x < 0.5 {
-                2f64.powf(20.0 * x - 10.0) / 2.0
-            } else {
-                (2.0 - 2f64.powf(-20.0 * x + 10.0)) / 2.0
-            }
-        }
-        InBack => 2.70158 * x.powi(3) - 1.70158 * x * x,
-        OutBack => {
-            let x = x - 1.0;
-            1.0 + 2.70158 * x.powi(3) + 1.70158 * x * x
-        }
-        InOutBack => {
-            let overshoot = 1.70158 * 1.525;
-            if x < 0.5 {
-                (2.0 * x).powi(2) * ((overshoot + 1.0) * 2.0 * x - overshoot) / 2.0
-            } else {
-                f64::midpoint((2.0 * x - 2.0).powi(2) * ((overshoot + 1.0) * (x * 2.0 - 2.0) + overshoot), 2.0)
-            }
-        }
-        OutElastic => {
-            if x <= 0.0 || x >= 1.0 {
-                x
-            } else {
-                2f64.powf(-10.0 * x) * ((x * 10.0 - 0.75) * (2.0 * PI / 3.0)).sin() + 1.0
-            }
-        }
-        OutBounce => {
-            let mut x = x;
-            let (scale, width) = (7.5625, 2.75);
-            if x < 1.0 / width {
-                scale * x * x
-            } else if x < 2.0 / width {
-                x -= 1.5 / width;
-                scale * x * x + 0.75
-            } else if x < 2.5 / width {
-                x -= 2.25 / width;
-                scale * x * x + 0.9375
-            } else {
-                x -= 2.625 / width;
-                scale * x * x + 0.984_375
-            }
-        }
-        _ => x,
-    }
+    let call = call.ok().with_context(|| format!("`{name}` takes {arity} argument(s), got {given}"))?;
+    Ok(if constant { Expr::Num(call.eval(&Vars::default())) } else { call })
 }
 
 impl Expr {
-    pub fn parse(src: &str) -> Result<Expr> {
-        let toks = lex(src)?;
-        let mut p = Parser { toks, pos: 0 };
-        let root = p.ternary()?;
-        if p.pos != p.toks.len() {
-            bail!("unexpected `{}` in expression `{src}`", p.toks[p.pos].text());
+    pub fn parse(src: &str, scope: Scope) -> Result<Expr> {
+        let mut parser = Parser { rest: src.trim_start(), scope };
+        let expr = parser.expression()?;
+        if !parser.rest.is_empty() {
+            bail!("unexpected {} in expression `{src}`", parser.found());
         }
-        Ok(Expr { root })
+        Ok(expr)
     }
 
     pub fn eval(&self, v: &Vars) -> f64 {
-        eval(&self.root, v)
-    }
-
-    /// The constant value, if the expression reads no variables.
-    pub fn constant(&self) -> Option<f64> {
-        (!reads(&self.root, &|_| true)).then(|| eval(&self.root, &Vars::default()))
-    }
-
-    /// Whether the expression reads `i` or `n`, which only text `glyphs` properties define.
-    pub fn reads_glyph_vars(&self) -> bool {
-        reads(&self.root, &|v| matches!(v, Var::I | Var::N))
-    }
-}
-
-fn reads(n: &Node, which: &dyn Fn(Var) -> bool) -> bool {
-    match n {
-        Node::Num(_) => false,
-        Node::Var(v) => which(*v),
-        Node::Neg(a) | Node::Not(a) => reads(a, which),
-        Node::Bin(_, a, b) => reads(a, which) || reads(b, which),
-        Node::Cond(a, b, c) => reads(a, which) || reads(b, which) || reads(c, which),
-        Node::Call(_, args) => args.iter().any(|a| reads(a, which)),
-    }
-}
-
-fn truth(value: bool) -> f64 {
-    if value { 1.0 } else { 0.0 }
-}
-
-#[expect(clippy::float_cmp, reason = "the expression language's == and != compare exactly, like WGSL's")]
-fn binary(op: Op, x: f64, y: f64) -> f64 {
-    match op {
-        Op::Add => x + y,
-        Op::Sub => x - y,
-        Op::Mul => x * y,
-        Op::Div => x / y,
-        Op::Mod => x.rem_euclid(y),
-        Op::Pow => x.powf(y),
-        Op::Lt => truth(x < y),
-        Op::Le => truth(x <= y),
-        Op::Gt => truth(x > y),
-        Op::Ge => truth(x >= y),
-        Op::Eq => truth(x == y),
-        Op::Ne => truth(x != y),
-        Op::And | Op::Or => unreachable!(),
-    }
-}
-
-fn eval(node: &Node, vars: &Vars) -> f64 {
-    match node {
-        Node::Num(x) => *x,
-        Node::Var(var) => match var {
-            Var::T => vars.t,
-            Var::Time => vars.time,
-            Var::Frame => vars.frame,
-            Var::Dur => vars.dur,
-            Var::I => vars.i,
-            Var::N => vars.n,
-        },
-        Node::Neg(operand) => -eval(operand, vars),
-        Node::Not(operand) => truth(eval(operand, vars) == 0.0),
-        Node::Bin(op, left, right) => {
-            let x = eval(left, vars);
-            match op {
-                Op::And => return truth(x != 0.0 && eval(right, vars) != 0.0),
-                Op::Or => return truth(x != 0.0 || eval(right, vars) != 0.0),
-                _ => {}
-            }
-            binary(*op, x, eval(right, vars))
-        }
-        Node::Cond(condition, then, otherwise) => {
-            if eval(condition, vars) == 0.0 {
-                eval(otherwise, vars)
-            } else {
-                eval(then, vars)
-            }
-        }
-        Node::Call(f, args) => {
-            let mut a = [0.0; 5];
-            for (k, arg) in args.iter().enumerate() {
-                a[k] = eval(arg, vars);
-            }
-            call(*f, &a[..args.len()])
-        }
-    }
-}
-
-#[derive(Clone, Debug, PartialEq)]
-enum Tok {
-    Num(f64),
-    Ident(String),
-    Sym(&'static str),
-}
-
-impl Tok {
-    fn text(&self) -> String {
         match self {
-            Tok::Num(x) => x.to_string(),
-            Tok::Ident(s) => s.clone(),
-            Tok::Sym(s) => s.to_string(),
+            Expr::Num(x) => *x,
+            Expr::Var(read) => read(v),
+            Expr::Call1(f, args) => f(args[0].eval(v)),
+            Expr::Call2(f, args) => f(args[0].eval(v), args[1].eval(v)),
+            Expr::Call3(f, args) => f(args[0].eval(v), args[1].eval(v), args[2].eval(v)),
+            Expr::Call5(f, args) => {
+                f(args[0].eval(v), args[1].eval(v), args[2].eval(v), args[3].eval(v), args[4].eval(v))
+            }
         }
     }
 }
 
-fn lex(src: &str) -> Result<Vec<Tok>> {
-    const SYMS: &[&str] = &[
-        "<=", ">=", "==", "!=", "&&", "||", "**", "+", "-", "*", "/", "%", "^", "(", ")", ",", "<", ">", "?", ":", "!",
-    ];
-    let b = src.as_bytes();
-    let mut out = Vec::new();
-    let mut i = 0;
-    'outer: while i < b.len() {
-        let c = b[i] as char;
-        if c.is_whitespace() {
-            i += 1;
-            continue;
-        }
-        if c.is_ascii_digit() || (c == '.' && i + 1 < b.len() && (b[i + 1] as char).is_ascii_digit()) {
-            let s = i;
-            while i < b.len() && ((b[i] as char).is_ascii_digit() || b[i] == b'.') {
-                i += 1;
-            }
-            if i < b.len() && (b[i] == b'e' || b[i] == b'E') {
-                let save = i;
-                i += 1;
-                if i < b.len() && (b[i] == b'+' || b[i] == b'-') {
-                    i += 1;
-                }
-                if i < b.len() && (b[i] as char).is_ascii_digit() {
-                    while i < b.len() && (b[i] as char).is_ascii_digit() {
-                        i += 1;
-                    }
-                } else {
-                    i = save;
-                }
-            }
-            out.push(Tok::Num(src[s..i].parse().map_err(|_| anyhow!("bad number `{}` in `{src}`", &src[s..i]))?));
-            continue;
-        }
-        if c.is_ascii_alphabetic() || c == '_' {
-            let s = i;
-            while i < b.len() && ((b[i] as char).is_ascii_alphanumeric() || b[i] == b'_') {
-                i += 1;
-            }
-            out.push(Tok::Ident(src[s..i].to_string()));
-            continue;
-        }
-        for s in SYMS {
-            if src[i..].starts_with(s) {
-                out.push(Tok::Sym(if *s == "**" { "^" } else { s }));
-                i += s.len();
-                continue 'outer;
-            }
-        }
-        bail!("unexpected character `{c}` in expression `{src}`");
-    }
-    Ok(out)
+struct Parser<'a> {
+    rest: &'a str,
+    scope: Scope,
 }
 
-struct Parser {
-    toks: Vec<Tok>,
-    pos: usize,
-}
+impl<'a> Parser<'a> {
+    fn eat(&mut self, symbol: &str) -> bool {
+        let after = self.rest.strip_prefix(symbol);
+        self.rest = after.map_or(self.rest, str::trim_start);
+        after.is_some()
+    }
 
-impl Parser {
-    fn peek(&self) -> Option<&Tok> {
-        self.toks.get(self.pos)
+    fn expect(&mut self, symbol: &str) -> Result<()> {
+        if !self.eat(symbol) {
+            bail!("expected `{symbol}`, found {}", self.found());
+        }
+        Ok(())
     }
-    fn eat(&mut self, s: &str) -> bool {
-        if matches!(self.peek(), Some(Tok::Sym(x)) if *x == s) {
-            self.pos += 1;
-            true
-        } else {
-            false
+
+    fn take(&mut self, len: usize) -> &'a str {
+        let (taken, rest) = self.rest.split_at(len);
+        self.rest = rest.trim_start();
+        taken
+    }
+
+    fn word_len(&self) -> usize {
+        self.rest.find(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).unwrap_or(self.rest.len())
+    }
+
+    fn found(&self) -> String {
+        match self.rest.chars().next() {
+            None => "the end".into(),
+            Some(c) => format!("`{}`", self.rest.split_at(self.word_len().max(c.len_utf8())).0),
         }
     }
-    fn expect(&mut self, s: &str) -> Result<()> {
-        if self.eat(s) {
-            Ok(())
-        } else {
-            bail!("expected `{s}`, found {}", self.peek().map_or("the end".into(), |t| format!("`{}`", t.text())))
+
+    fn expression(&mut self) -> Result<Expr> {
+        let condition = self.binary(0)?;
+        if !self.eat("?") {
+            return Ok(condition);
         }
+        let then = self.expression()?;
+        self.expect(":")?;
+        let otherwise = self.expression()?;
+        call("?", Func::Three(|c, a, b| if c == 0.0 { b } else { a }), vec![condition, then, otherwise])
     }
-    fn ternary(&mut self) -> Result<Node> {
-        let c = self.binary(0)?;
-        if self.eat("?") {
-            let a = self.ternary()?;
-            self.expect(":")?;
-            let e = self.ternary()?;
-            return Ok(Node::Cond(Box::new(c), Box::new(a), Box::new(e)));
+
+    fn binary(&mut self, lowest: u8) -> Result<Expr> {
+        let mut left = self.prefix()?;
+        while let Some(&(symbol, precedence, right_lowest, f)) =
+            OPERATORS.iter().find(|(symbol, ..)| self.rest.starts_with(symbol))
+            && precedence >= lowest
+        {
+            self.eat(symbol);
+            left = call(symbol, Func::Two(f), vec![left, self.binary(right_lowest)?])?;
         }
-        Ok(c)
+        Ok(left)
     }
-    fn binary(&mut self, min: u8) -> Result<Node> {
-        let mut l = self.unary()?;
-        while let Some(Tok::Sym(s)) = self.peek() {
-            let (op, prec, right) = match *s {
-                "||" => (Op::Or, 1, false),
-                "&&" => (Op::And, 2, false),
-                "==" => (Op::Eq, 3, false),
-                "!=" => (Op::Ne, 3, false),
-                "<" => (Op::Lt, 4, false),
-                "<=" => (Op::Le, 4, false),
-                ">" => (Op::Gt, 4, false),
-                ">=" => (Op::Ge, 4, false),
-                "+" => (Op::Add, 5, false),
-                "-" => (Op::Sub, 5, false),
-                "*" => (Op::Mul, 6, false),
-                "/" => (Op::Div, 6, false),
-                "%" => (Op::Mod, 6, false),
-                "^" => (Op::Pow, 8, true),
-                _ => break,
-            };
-            if prec < min {
-                break;
+
+    fn prefix(&mut self) -> Result<Expr> {
+        let prefixes: [(&str, Call1); 3] = [("-", |x| -x), ("+", |x| x), ("!", |x| f64::from(x == 0.0))];
+        for (symbol, f) in prefixes {
+            if self.eat(symbol) {
+                return call(symbol, Func::One(f), vec![self.binary(PREFIX_PRECEDENCE)?]);
             }
-            self.pos += 1;
-            let r = self.binary(if right { prec } else { prec + 1 })?;
-            l = Node::Bin(op, Box::new(l), Box::new(r));
-        }
-        Ok(l)
-    }
-    fn unary(&mut self) -> Result<Node> {
-        if self.eat("-") {
-            return Ok(Node::Neg(Box::new(self.binary(7)?)));
-        }
-        if self.eat("+") {
-            return self.binary(7);
-        }
-        if self.eat("!") {
-            return Ok(Node::Not(Box::new(self.binary(7)?)));
         }
         self.atom()
     }
-    fn atom(&mut self) -> Result<Node> {
-        let tok = self.toks.get(self.pos).cloned().ok_or_else(|| anyhow!("expression ends too early"))?;
-        self.pos += 1;
-        match tok {
-            Tok::Num(x) => Ok(Node::Num(x)),
-            Tok::Sym("(") => {
-                let e = self.ternary()?;
-                self.expect(")")?;
-                Ok(e)
+
+    fn atom(&mut self) -> Result<Expr> {
+        if self.eat("(") {
+            let inner = self.expression()?;
+            self.expect(")")?;
+            return Ok(inner);
+        }
+        if self.rest.trim_start_matches('.').starts_with(|c: char| c.is_ascii_digit()) {
+            return self.number();
+        }
+        if !self.rest.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_') {
+            bail!("expected a value, found {}", self.found());
+        }
+        let name = self.take(self.word_len());
+        if self.eat("(") { self.call(name) } else { self.variable(name) }
+    }
+
+    fn number(&mut self) -> Result<Expr> {
+        let digits = |s: &'a str| s.trim_start_matches(|c: char| c.is_ascii_digit());
+        let after = self.rest.trim_start_matches(|c: char| c.is_ascii_digit() || c == '.');
+        let exponent = after.strip_prefix(['e', 'E']).map(|x| x.strip_prefix(['+', '-']).unwrap_or(x));
+        let after = exponent.filter(|x| digits(x).len() < x.len()).map_or(after, digits);
+        let text = self.take(self.rest.len() - after.len());
+        text.parse().map(Expr::Num).with_context(|| format!("bad number `{text}`"))
+    }
+
+    fn call(&mut self, name: &str) -> Result<Expr> {
+        let func = named(FUNCTIONS, name).or_else(|| named(EASINGS, name).map(Func::One)).ok_or_else(|| {
+            let names: Vec<&str> = FUNCTIONS.iter().map(|f| f.0).chain(EASINGS.iter().map(|e| e.0)).collect();
+            anyhow!("unknown function `{name}`; available: {}", names.join(", "))
+        })?;
+        let mut args = Vec::new();
+        while !self.eat(")") {
+            if !args.is_empty() {
+                self.expect(",")?;
             }
-            Tok::Ident(name) => {
-                if self.eat("(") {
-                    let (f, arity) = lookup(&name).ok_or_else(|| {
-                        anyhow!("unknown function `{name}`; available: {}", FUNCTION_NAMES.join(", "))
-                    })?;
-                    let mut args = Vec::new();
-                    if !self.eat(")") {
-                        loop {
-                            args.push(self.ternary()?);
-                            if self.eat(")") {
-                                break;
-                            }
-                            self.expect(",")?;
-                        }
-                    }
-                    if args.len() != arity {
-                        bail!("`{name}` takes {arity} argument(s), got {}", args.len());
-                    }
-                    return Ok(Node::Call(f, args));
-                }
-                let var = match name.as_str() {
-                    "t" => Var::T,
-                    "time" => Var::Time,
-                    "frame" => Var::Frame,
-                    "dur" => Var::Dur,
-                    "i" => Var::I,
-                    "n" => Var::N,
-                    "pi" | "PI" => return Ok(Node::Num(std::f64::consts::PI)),
-                    "e" | "E" => return Ok(Node::Num(std::f64::consts::E)),
-                    _ => bail!("unknown variable `{name}`; available: t, time, frame, dur, i, n, pi, e"),
-                };
-                Ok(Node::Var(var))
-            }
-            Tok::Sym(s) => bail!("unexpected `{s}`"),
+            args.push(self.expression()?);
+        }
+        call(name, func, args)
+    }
+
+    fn variable(&self, name: &str) -> Result<Expr> {
+        let find = |vars: &[(&str, Expr)]| vars.iter().find(|(known, _)| *known == name).map(|(_, var)| var.clone());
+        match (find(LAYER_VARS), find(GLYPH_VARS), self.scope) {
+            (Some(var), ..) | (_, Some(var), Scope::Glyph) => Ok(var),
+            (_, Some(_), Scope::Layer) => bail!("`{name}` exists only in a text layer's `glyphs`"),
+            _ => bail!("unknown variable `{name}`; available: t, time, frame, dur, pi, e, and in `glyphs` i, n"),
         }
     }
 }
@@ -628,8 +388,12 @@ impl Parser {
 mod tests {
     use super::*;
 
+    fn parse(s: &str) -> Result<Expr> {
+        Expr::parse(s, Scope::Layer)
+    }
+
     fn ev(s: &str, t: f64) -> f64 {
-        Expr::parse(s).unwrap().eval(&Vars { t, ..Default::default() })
+        parse(s).unwrap().eval(&Vars { t, ..Default::default() })
     }
 
     #[test]
@@ -654,15 +418,15 @@ mod tests {
 
     #[test]
     fn errors_name_the_problem() {
-        assert!(Expr::parse("foo(t)").unwrap_err().to_string().contains("unknown function"));
-        assert!(Expr::parse("x + 1").unwrap_err().to_string().contains("unknown variable"));
-        assert!(Expr::parse("sin(1, 2)").unwrap_err().to_string().contains("takes 1"));
-        assert!(Expr::parse("(1 + 2").is_err());
+        assert!(parse("foo(t)").unwrap_err().to_string().contains("unknown function"));
+        assert!(parse("x + 1").unwrap_err().to_string().contains("unknown variable"));
+        assert!(parse("sin(1, 2)").unwrap_err().to_string().contains("takes 1"));
+        assert!(parse("(1 + 2").is_err());
     }
 
     #[test]
     fn constants_fold() {
-        assert_eq!(Expr::parse("2 * pi").unwrap().constant(), Some(2.0 * std::f64::consts::PI));
-        assert_eq!(Expr::parse("2 * t").unwrap().constant(), None);
+        assert!(matches!(parse("2 * pi").unwrap(), Expr::Num(x) if (x - 2.0 * PI).abs() < 1e-12));
+        assert!(!matches!(parse("2 * t").unwrap(), Expr::Num(_)));
     }
 }
